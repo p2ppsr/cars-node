@@ -48,7 +48,10 @@ RUN curl --fail --location --proto '=https' --tlsv1.2 \
     tar --extract --gzip --file go.tar.gz --directory /usr/local && \
     rm go.tar.gz
 
+# The rootless builder sees more CPUs than its shared service quota.
+# Bound both package parallelism and Go threads in this tools stage only.
 ENV PATH="/usr/local/go/bin:${PATH}" \
+    GOMAXPROCS=2 \
     GOTOOLCHAIN=local \
     GOPROXY="https://proxy.golang.org,direct" \
     GOSUMDB="sum.golang.org"

@@ -216,6 +216,9 @@ test('control-plane image and deploy path pin and verify the production supply c
   assert.match(dockerfile, /ARG HELM_VERSION=v4\.2\.4/)
   assert.equal((dockerfile.match(/sha256sum --check --strict/g) || []).length, 2)
   assert.match(dockerfile, /FROM node-tools AS tools/)
+  const tools = dockerfile.split('FROM node-tools AS tools')[1].split('\nFROM ')[0]
+  assert.match(tools, /GOMAXPROCS=2\s/)
+  assert.equal((dockerfile.match(/GOMAXPROCS=/g) || []).length, 1)
   assert.equal((dockerfile.match(/go mod verify/g) || []).length, 2)
   assert.match(dockerfile, /CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build/)
   assert.match(dockerfile, /FROM \$\{BUILDAH_IMAGE\} AS build/)
