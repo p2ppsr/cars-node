@@ -1,6 +1,6 @@
 # Use the publisher's immutable patch-release image and verify the installed
-# Buildah version after OS security updates. The October 18 Fedora update
-# advances Buildah to the reviewed 1.43.5 symlink-escape fixes.
+# Buildah version after OS security updates. Pin the Fedora 44 package
+# available to the runtime stage and verify both the RPM and CLI versions.
 ARG BUILDAH_IMAGE=quay.io/buildah/stable:v1.43.4-immutable@sha256:6f237dd57d662fe3e86e6d5cae018585173913783d3a4480d729fc8b92247487
 
 FROM ${BUILDAH_IMAGE} AS node-tools
@@ -103,7 +103,7 @@ FROM ${BUILDAH_IMAGE} AS runtime
 
 # Include the security package in the cache key so an older cached dnf upgrade
 # cannot supply the runtime package. Verify it before copying application code.
-ARG BUILDAH_RPM_VERSION=1.43.5-1.fc44
+ARG BUILDAH_RPM_VERSION=1.43.6-1.fc44
 RUN dnf upgrade -y --refresh && \
     dnf install -y "buildah-${BUILDAH_RPM_VERSION}" bash ca-certificates openssl shadow-utils && \
     test "$(rpm -q --qf '%{VERSION}-%{RELEASE}' buildah)" = "${BUILDAH_RPM_VERSION}" && \
@@ -132,8 +132,8 @@ RUN set -eux; install -d -m 0755 /app/src/migrations && \
     test "$(node --version)" = "v24.22.1" && \
     test "$(kubectl version --client=true --output=json | node -pe 'JSON.parse(require("fs").readFileSync(0)).clientVersion.gitVersion')" = "v1.34.11+cars.2" && \
     test "$(helm version --template '{{.Version}}')" = "v4.2.4+cars-patched-go1.26.10" && \
-    test "$(buildah --version)" = 'buildah version 1.43.5 (image-spec 1.1.1, runtime-spec 1.2.1)' && \
-    test "$(rpm -q --qf '%{VERSION}-%{RELEASE}' buildah)" = '1.43.5-1.fc44'
+    test "$(buildah --version)" = 'buildah version 1.43.6 (image-spec 1.1.1, runtime-spec 1.2.1)' && \
+    test "$(rpm -q --qf '%{VERSION}-%{RELEASE}' buildah)" = '1.43.6-1.fc44'
 
 ENV CARS_MIGRATIONS_DIR=/app/src/migrations
 
