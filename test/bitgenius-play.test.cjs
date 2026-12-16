@@ -158,7 +158,7 @@ test('ambiguous COPY input, oversized bundles and unusual modes fall back, links
   assert.equal(build(), undefined)
   fs.unlinkSync(path.join(root, 'oversize'))
   fs.symlinkSync('index.html', path.join(root, 'alias'))
-  assert.throws(build, /Unexpected static file type/)
+  assert.throws(build, { code: 'ELOOP' })
   fs.unlinkSync(path.join(root, 'alias'))
   for (let i = 0; i < 40; i++) put('file' + i, '')
   assert.equal(build(), undefined)

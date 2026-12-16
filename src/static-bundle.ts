@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { lstatSync, readdirSync, readFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 // Exactly the base used by the ordinary static frontend image build.
@@ -27,17 +27,22 @@ export function staticBundle(directory: string, project: string, deployment: str
       if (entries.length >= maxFiles || relative.length > 220 || !/^[a-zA-Z0-9_.@~-]+$/.test(name)
           || name.startsWith('..') || /(?:^|\.)(?:dockerignore|containerignore)$/i.test(name)) return false;
       const file = join(directory, relative);
-      const stat = lstatSync(file);
-      if (stat.isDirectory()) {
-        if ((stat.mode & 0o7777) !== 0o755 || !visit(relative + '/', depth + 1)) return false;
-        continue;
+      const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        const stat = fstatSync(fd);
+        if (stat.isDirectory()) {
+          if ((stat.mode & 0o7777) !== 0o755 || !visit(relative + '/', depth + 1)) return false;
+          continue;
+        }
+        if (!stat.isFile() || stat.nlink !== 1) throw new Error('Unexpected static file type');
+        if ((stat.mode & 0o7777) !== 0o644 || stat.size > maxBytes - bytes) return false;
+        const data = readFileSync(fd);
+        if (data.length !== stat.size) throw new Error('Static input changed');
+        bytes += data.length;
+        entries.push([relative, data.toString('base64')]);
+      } finally {
+        closeSync(fd);
       }
-      if (!stat.isFile() || stat.nlink !== 1) throw new Error('Unexpected static file type');
-      if ((stat.mode & 0o7777) !== 0o644 || stat.size > maxBytes - bytes) return false;
-      const data = readFileSync(file);
-      if (data.length !== stat.size) throw new Error('Static input changed');
-      bytes += data.length;
-      entries.push([relative, data.toString('base64')]);
     }
     return true;
   };
