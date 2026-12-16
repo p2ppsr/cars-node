@@ -36,6 +36,9 @@ import {
 } from '../network';
 import { inspectProjectCapabilities, replaceProjectCapabilities } from '../advertisements/registry';
 import { buildProjectGatewayResources } from '../gateway-routes';
+import { authorizePlay } from '../play-publisher';
+import { FRONTEND_RUNTIME, staticBundle, verifyStaticRelease, type StaticBundle } from '../static-bundle';
+import { runKubectlRead } from '../kubectl-read';
 import { isPublicDiscoveryRoot } from '../public-discovery-root';
 import { ensureProjectNamespace } from '../namespace-lifecycle';
 import { deploymentWorkspaceRoot } from '../deployment-workspace';
@@ -245,6 +248,7 @@ export default async (req: Request, res: Response) => {
     const claimedRows = await db.transaction(async trx => {
       const current = await trx('projects').where({ id: project.id }).forUpdate().first();
       if (!current || current.deletion_requested_at) return -1;
+      project = current;
       return trx('deploys').where({ id: deploy.id, status: 'pending' }).update({
         status: 'uploading', error_message: null, accepted_at: trx.fn.now(),
       });
@@ -338,6 +342,8 @@ export default async (req: Request, res: Response) => {
     }
 
     // 11) Build/push Docker images
+    const play = await authorizePlay(db, project, deploy.creator_identity_key, frontendEnabled, backendEnabled);
+    let bundle: StaticBundle | undefined;
     const registryHost = process.env.DOCKER_REGISTRY || 'cars-registry:5000';
     let backendImage: string | null = null;
     let frontendImage: string | null = null;
@@ -345,7 +351,6 @@ export default async (req: Request, res: Response) => {
     // --- Frontend build/push ---
     if (frontendEnabled) {
       frontendImage = `${registryHost}/cars-project-${project.project_uuid}/frontend:${deploymentId}`;
-      await logStep('Building frontend image...');
       const frontendDir = path.join(uploadDir, 'frontend');
       if (!fs.existsSync(frontendDir)) {
         const errMsg = 'Frontend directory not found but frontend deployment requested.';
@@ -370,22 +375,32 @@ export default async (req: Request, res: Response) => {
       // Dockerfile for serving static files
       fs.writeFileSync(
         path.join(frontendDir, 'Dockerfile'),
-        `FROM docker.io/nginx/nginx-unprivileged:1.31.9-alpine@sha256:60214a103e6f38e953ff957f34b1f2e97a9db801ab2df3821da955d0fe6cadd6
+        `FROM ${FRONTEND_RUNTIME}
 COPY nginx.conf /etc/nginx/conf.d/default.conf
 COPY . /usr/share/nginx/html
 EXPOSE ${frontendPort}`
       );
 
-      // Build + push in the isolated, tokenless build sidecar.
-      frontendImage = await buildProjectImage({
-        kind: 'frontend',
-        projectId: project.project_uuid,
-        deploymentId,
-        contextDir: frontendDir,
-        image: frontendImage,
-      });
-      await logStep(`Frontend image built: ${frontendImage}`);
-      await logStep(`Frontend image pushed: ${frontendImage}`);
+      if (play && process.env.CARS_PLAY_STATIC_BUNDLES === 'true') {
+        for (const generated of ['Dockerfile', 'nginx.conf']) fs.chmodSync(path.join(frontendDir, generated), 0o644);
+        bundle = staticBundle(frontendDir, project.project_uuid, deploymentId);
+      }
+      if (bundle) {
+        frontendImage = FRONTEND_RUNTIME;
+        await logStep(`Static frontend sha256:${bundle.digest} (${bundle.bytes} bytes) runtime ${frontendImage}`);
+      } else {
+        // Build + push in the isolated, tokenless build sidecar.
+        await logStep('Building frontend image...');
+        frontendImage = await buildProjectImage({
+          kind: 'frontend',
+          projectId: project.project_uuid,
+          deploymentId,
+          contextDir: frontendDir,
+          image: frontendImage,
+        });
+        await logStep(`Frontend image built: ${frontendImage}`);
+        await logStep(`Frontend image pushed: ${frontendImage}`);
+      }
     }
 
     // --- Backend build/push ---
@@ -489,7 +504,9 @@ EXPOSE ${frontendPort}`
     ).map(([name, value]) => `        - name: ${name}\n          value: ${yamlString(value)}\n`).join('');
 
     // 14) Generate Helm chart
-    const helmDir = path.join(uploadDir, 'helm');
+    // Keep the generated deployment and its recovery record separate from
+    // artifact files, even if the source tree contains its own helm folder.
+    const helmDir = path.join(workspaceRoot, 'helm');
     fs.ensureDirSync(helmDir);
 
     // Chart.yaml
@@ -529,6 +546,7 @@ description: A chart to deploy a CARS project
 
     // Values for the chart
     const valuesObj = {
+      ...(play ? { playDeploymentId: deploymentId } : {}),
       backendImage,
       frontendImage,
       frontendPort,
@@ -558,6 +576,11 @@ description: A chart to deploy a CARS project
     fs.writeFileSync(path.join(helmDir, 'values.yaml'), JSON.stringify(valuesObj, null, 2));
 
     fs.ensureDirSync(path.join(helmDir, 'templates'));
+    if (bundle) {
+      // Keep the immutable inputs in Helm history for atomic rollback. The
+      // ConfigMap belongs to this release and shares its deletion lifecycle.
+      fs.writeFileSync(path.join(helmDir, 'templates', 'static.yaml'), JSON.stringify(bundle.configMap));
+    }
 
     // _helpers.tpl
     fs.writeFileSync(
@@ -600,7 +623,7 @@ stringData:
       `apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "cars-project.fullname" . }}-deployment
+  name: {{ include "cars-project.fullname" . }}-deployment${bundle ? '\n  annotations: ' + JSON.stringify(bundle.annotations) : ''}
   labels:
     app: {{ include "cars-project.fullname" . }}
 spec:
@@ -617,7 +640,7 @@ spec:
     matchLabels:
       app: {{ include "cars-project.fullname" . }}
   template:
-    metadata:
+    metadata:${bundle ? '\n      annotations: ' + JSON.stringify(bundle.podAnnotations) : ''}
       labels:
         app: {{ include "cars-project.fullname" . }}
     spec:
@@ -860,11 +883,13 @@ ${propagationProviderEnv}        - name: KNEX_URL
         volumeMounts:
         - name: tmp
           mountPath: /tmp
+${bundle ? bundle.mounts.map(m => '        - ' + JSON.stringify(m)).join('\n') : ''}
       {{- end }}
       volumes:
       - name: tmp
         emptyDir:
           sizeLimit: 256Mi
+${bundle ? '      - ' + JSON.stringify(bundle.volume) : ''}
 `
     );
 
@@ -1005,6 +1030,7 @@ spec:
       backendHost: valuesObj.ingressHostBackend,
       frontendCustomDomain: valuesObj.ingressCustomFrontend,
       backendCustomDomain: valuesObj.ingressCustomBackend,
+      sharedPlayTLS: play,
     });
     fs.writeFileSync(
       path.join(helmDir, 'templates', 'gateway.yaml'),
@@ -1465,6 +1491,9 @@ spec:
     await logStep(`Helm chart generated at ${helmDir}`);
 
     // 15) Deploy with Helm
+    if (play) {
+      await authorizePlay(db, project, deploy.creator_identity_key, frontendEnabled, backendEnabled);
+    }
     const helmTimeout = process.env.CARS_HELM_TIMEOUT || '20m';
     await runCommand('helm', [
       'upgrade', '--install', helmReleaseName, helmDir,
@@ -1480,6 +1509,15 @@ spec:
       'rollout', 'status', `deployment/${helmReleaseName}-deployment`,
       '-n', namespace, `--timeout=${helmTimeout}`,
     ], { stdio: 'inherit', timeoutMs: 45 * 60 * 1000 });
+    if (bundle) {
+      const result = await runKubectlRead([
+        'get', `deployment/${helmReleaseName}-deployment`, `configmap/${bundle.configMap.metadata.name}`,
+        '-n', namespace, '-o', 'json',
+      ], (args, _, timeoutMs) => runCommand('kubectl', args, { timeoutMs }));
+      const { items } = JSON.parse(result);
+      verifyStaticRelease(bundle, items.find(i => i.kind === 'Deployment'), items.find(i => i.kind === 'ConfigMap'));
+      await logStep(`Verified static frontend sha256:${bundle.digest} for release ${deploymentId}`);
+    }
     await logStep(`Project ${project.project_uuid}, release ${deploymentId} rolled out successfully.`);
 
     // The release itself is the source of truth for the capabilities the node
@@ -1523,6 +1561,10 @@ spec:
       completionMessage += ` backendCustom=${project.backend_custom_domain}`;
     }
     await logStep(completionMessage);
+    await db('cars_domain_claims').where({ project_id: project.id })
+      .where('domain', 'like', '%.play.bitgenius.net')
+      .whereNotIn('domain', [project.frontend_custom_domain, project.backend_custom_domain].filter(Boolean))
+      .del();
     await db('deploys').where({ id: deploy.id }).update({
       status: 'succeeded',
       error_message: null,
