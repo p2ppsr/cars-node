@@ -24,7 +24,9 @@ function checkGeneratedRuntime(dependencies, shouldLoad) {
     if (shouldLoad) assert.equal(result.status, 0, result.stderr)
     else {
       assert.notEqual(result.status, 0)
-      assert.match(result.stderr, /does not provide an export named 'createPublicHTTPSFetch'/)
+      // The generated dependency graph may reach wallet-toolbox-client's
+      // missing SDK import before the overlay's missing named export.
+      assert.match(result.stderr, /does not provide an export named 'createPublicHTTPSFetch'|ERR_MODULE_NOT_FOUND.*@bsv\/sdk\/dist\/esm\/src\/primitives\/SafeRecord\.js' imported from .*@bsv\/wallet-toolbox-client\/out\/index\.client\.mjs/)
     }
   } finally {
     fs.rmSync(directory, { recursive: true, force: true })

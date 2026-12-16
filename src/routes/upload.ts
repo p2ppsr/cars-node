@@ -835,8 +835,15 @@ ${propagationProviderEnv}        - name: KNEX_URL
           httpGet:
             path: /
             port: {{ .Values.frontendPort }}
+          {{- if .Values.backendImage }}
           initialDelaySeconds: 5
           periodSeconds: 10
+          {{- else }}
+          # Static NGINX already passed the startup HTTP probe. Keep the
+          # 30-second failure budget and the ten-second availability gate.
+          periodSeconds: 2
+          failureThreshold: 15
+          {{- end }}
         livenessProbe:
           httpGet:
             path: /

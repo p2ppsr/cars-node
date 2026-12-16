@@ -39,8 +39,8 @@ COPY --from=release-security /security/release-sbom.cdx.json /release-sbom.cdx.j
 
 FROM node-tools AS tools
 
-ARG GO_VERSION=1.26.10
-ARG GO_SHA256=ccfe7ae822d2c2f41f4fe7c956199967a4dac22d0ee0d2b2bfdb440aab3b20c5
+ARG GO_VERSION=1.26.12
+ARG GO_SHA256=625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f
 RUN curl --fail --location --proto '=https' --tlsv1.2 \
       --output go.tar.gz \
       "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" && \
@@ -77,7 +77,7 @@ RUN cd kubectl && \
     go mod verify && \
     CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
       -trimpath -buildvcs=false \
-      -ldflags="-s -w -X k8s.io/component-base/version.gitMajor=1 -X k8s.io/component-base/version.gitMinor=34 -X k8s.io/component-base/version.gitVersion=${KUBECTL_VERSION}+cars.2 -X k8s.io/component-base/version.gitCommit=${KUBECTL_COMMIT} -X k8s.io/component-base/version.gitTreeState=clean" \
+      -ldflags="-s -w -X k8s.io/component-base/version.gitMajor=1 -X k8s.io/component-base/version.gitMinor=34 -X k8s.io/component-base/version.gitVersion=${KUBECTL_VERSION}+cars.3 -X k8s.io/component-base/version.gitCommit=${KUBECTL_COMMIT} -X k8s.io/component-base/version.gitTreeState=clean" \
       -o /usr/local/bin/kubectl . && \
     go clean -cache -modcache && \
     rm -rf /usr/local/go /tmp/cars-runtime-tools
@@ -133,8 +133,8 @@ RUN set -eux; install -d -m 0755 /app/src/migrations && \
     test ! -e /usr/local/bin/npm && \
     test ! -d /usr/local/lib/node_modules/npm && \
     test "$(node --version)" = "v24.22.1" && \
-    test "$(kubectl version --client=true --output=json | node -pe 'JSON.parse(require("fs").readFileSync(0)).clientVersion.gitVersion')" = "v1.34.11+cars.2" && \
-    test "$(helm version --template '{{.Version}}')" = "v4.2.4+cars-patched-go1.26.10" && \
+    test "$(kubectl version --client=true --output=json | node -pe 'JSON.parse(require("fs").readFileSync(0)).clientVersion.gitVersion')" = "v1.34.11+cars.3" && \
+    test "$(helm version --template '{{.Version}}')" = "v4.2.4+cars-patched-go1.26.12" && \
     test "$(buildah --version)" = 'buildah version 1.43.6 (image-spec 1.1.1, runtime-spec 1.2.1)' && \
     test "$(rpm -q --qf '%{VERSION}-%{RELEASE}' buildah)" = '1.43.6-1.fc44'
 
