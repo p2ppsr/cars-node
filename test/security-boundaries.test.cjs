@@ -94,7 +94,12 @@ test('release source removes shell builds and separates the build controller', (
   assert.doesNotMatch(builder, /--tls-verify=false/);
   assert.match(builder, /@\$\{digest\}/);
   const buildRoute = builder.slice(builder.indexOf("app.post('/v1/build'"));
-  const releaseLock = buildRoute.indexOf('buildActive = false;');
+  const acquireLock = buildRoute.indexOf('await builds.acquire(res)');
+  assert.ok(acquireLock > 0 && acquireLock < buildRoute.indexOf('await validateRequest(req.body)'),
+    'the per-replica slot must be owned before asynchronous path validation');
+  const releaseLock = buildRoute.indexOf('release();');
+  assert.ok(releaseLock > buildRoute.indexOf("'rmi', '--storage-driver=vfs'"),
+    'the next build must wait for image cleanup');
   assert.ok(releaseLock > 0, 'build controller must release its serialization lock');
   assert.ok(
     releaseLock < buildRoute.indexOf("return res.status(500).json({ error: 'Image build failed' })"),
@@ -104,6 +109,21 @@ test('release source removes shell builds and separates the build controller', (
     releaseLock < buildRoute.indexOf("res.json({ status: 'ok', ...result })"),
     'success response must not race build cleanup',
   );
+});
+
+test('frontend-only readiness follows startup promptly and retains availability and drain gates', () => {
+  const upload = fs.readFileSync(path.join(__dirname, '..', 'src', 'routes', 'upload.ts'), 'utf8');
+  const frontend = upload.slice(upload.indexOf('- name: frontend\n        image:'));
+  assert.match(frontend, /preStop:\s+sleep:\s+seconds: 30/);
+  assert.match(frontend, /startupProbe:\s+httpGet:\s+path: \/\s+port: {{ \.Values.frontendPort }}\s+failureThreshold: 30\s+periodSeconds: 2/);
+  const readiness = frontend.slice(frontend.indexOf('readinessProbe:'), frontend.indexOf('livenessProbe:'));
+  assert.match(readiness, /httpGet:\s+path: \/\s+port: {{ \.Values.frontendPort }}/);
+  assert.match(readiness, /{{- if \.Values.backendImage }}\s+initialDelaySeconds: 5\s+periodSeconds: 10/);
+  const standalone = readiness.split('{{- else }}')[1];
+  assert.doesNotMatch(standalone, /initialDelaySeconds/);
+  assert.match(standalone, /periodSeconds: 2\s+failureThreshold: 15/);
+  assert.match(upload, /minReadySeconds: 10/);
+  assert.match(upload, /maxSurge: 1\s+maxUnavailable: 0/);
 });
 
 test('deployment scratch paths are opaque and bound to both tenant identifiers', () => {

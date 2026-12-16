@@ -8,11 +8,11 @@ import { rateLimit } from 'express-rate-limit';
 import logger from './logger';
 import { runCommand } from './process';
 import type { BuildKind } from './build-controller';
+import { BuildQueue } from './build-queue';
 import { deploymentWorkspaceRoot } from './deployment-workspace';
 
 const projectIdPattern = /^[a-f0-9]{32}$/;
 const deploymentIdPattern = /^[a-f0-9]{32}$/;
-let buildActive = false;
 
 function listenPort(): number {
   const value = Number.parseInt(process.env.CARS_BUILD_CONTROLLER_LISTEN_PORT || '7790', 10);
@@ -87,10 +87,8 @@ async function validateRequest(body: any): Promise<{
   return { kind, projectId, deploymentId, contextDir: expectedDir, image: expectedImage };
 }
 
-async function main() {
-  token();
-  registry();
-  const registrySecurityFiles = await registrySecurity();
+export function createBuildControllerApp(registrySecurityFiles: Awaited<ReturnType<typeof registrySecurity>>) {
+  const builds = new BuildQueue();
   const app = express();
   app.disable('x-powered-by');
   app.use(express.json({ limit: '32kb' }));
@@ -105,7 +103,7 @@ async function main() {
   app.get('/health/ready', async (_req, res) => {
     try {
       await runCommand('buildah', ['--version'], { timeoutMs: 5000, maxOutputBytes: 4096 });
-      res.json({ status: 'ok', ready: true, buildActive });
+      res.json({ status: 'ok', ready: true, buildActive: builds.active, queuedBuilds: builds.depth });
     } catch {
       res.status(503).json({ status: 'error', ready: false });
     }
@@ -115,14 +113,22 @@ async function main() {
     next();
   });
   app.post('/v1/build', async (req, res) => {
-    if (buildActive) return res.status(429).json({ error: 'A build is already active on this CARS replica' });
+    const queuedAt = performance.now();
+    const release = await builds.acquire(res);
+    if (!release) {
+      if (res.destroyed) return;
+      return res.status(429).json({ error: 'A build is already active on this CARS replica' });
+    }
     let build: Awaited<ReturnType<typeof validateRequest>> | undefined;
     let result: { image: string; digest: string } | undefined;
     let buildFailed = false;
     try {
-      build = await validateRequest(req.body);
-      buildActive = true;
-      logger.info(build, 'Starting isolated CARS image build');
+      if (res.destroyed) return;
+      const queueWaitMs = Math.round(performance.now() - queuedAt);
+      const validated = await validateRequest(req.body);
+      if (res.destroyed) return;
+      build = validated;
+      logger.info({ ...build, queueWaitMs }, 'Starting isolated CARS image build');
       await runCommand('buildah', [
         'build', '--storage-driver=vfs', '--isolation=chroot', '--cap-drop=all',
         '-t', build.image, '.',
@@ -149,26 +155,36 @@ async function main() {
         alert: 'cars.build_controller.build_failed',
       }, 'CARS build controller failed');
     } finally {
-      if (build?.image) {
-        const digestPath = path.join(deploymentWorkspaceRoot(build.projectId, build.deploymentId), `push-${build.kind}.digest`);
-        await fs.rm(digestPath, { force: true }).catch(() => undefined);
-        await runCommand('buildah', [
-          'rmi', '--storage-driver=vfs', build.image,
-        ], { timeoutMs: 2 * 60 * 1000, maxOutputBytes: 256 * 1024 }).catch(error => {
-          logger.warn({
-            image: build?.image,
-            error: error.message,
-            alert: 'cars.build_controller.cleanup_failed',
-          }, 'CARS build controller could not remove a completed tenant image');
-        });
+      try {
+        if (build?.image) {
+          const digestPath = path.join(deploymentWorkspaceRoot(build.projectId, build.deploymentId), `push-${build.kind}.digest`);
+          await fs.rm(digestPath, { force: true }).catch(() => undefined);
+          await runCommand('buildah', [
+            'rmi', '--storage-driver=vfs', build.image,
+          ], { timeoutMs: 2 * 60 * 1000, maxOutputBytes: 256 * 1024 }).catch(error => {
+            logger.warn({
+              image: build?.image,
+              error: error.message,
+              alert: 'cars.build_controller.cleanup_failed',
+            }, 'CARS build controller could not remove a completed tenant image');
+          });
+        }
+      } finally {
+        release();
       }
-      buildActive = false;
     }
     if (buildFailed || !result) {
       return res.status(500).json({ error: 'Image build failed' });
     }
     res.json({ status: 'ok', ...result });
   });
+  return app;
+}
+
+async function main() {
+  token();
+  registry();
+  const app = createBuildControllerApp(await registrySecurity());
   const port = listenPort();
   const host = listenHost();
   const server = app.listen(port, host, () => logger.info({ host, port }, 'CARS build controller listening'));
