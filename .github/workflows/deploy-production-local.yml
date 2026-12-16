@@ -16,7 +16,11 @@ permissions:
   contents: read
 
 jobs:
+  tools:
+    uses: ./.github/workflows/compile-runtime-tools.yml
+
   build:
+    needs: tools
     runs-on:
       - self-hosted
       - evans-creek-local-deploy
@@ -38,6 +42,11 @@ jobs:
           git fetch --no-tags origin master
           git merge-base --is-ancestor "${SOURCE_SHA}" origin/master
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ${{ needs.tools.outputs.artifact }}
+          path: runtime-tools
+
       - name: Audit dependencies and generate SBOM
         env:
           BUILDKIT_PROGRESS: plain
@@ -52,6 +61,7 @@ jobs:
         id: build
         env:
           SOURCE_SHA: ${{ inputs.source_sha }}
+          EXPECTED_TOOL_DIGEST: ${{ needs.tools.outputs.digest }}
         run: scripts/k8s/build-local-image.sh
 
       - name: Scan production image
@@ -75,6 +85,7 @@ jobs:
             echo ''
             echo '- Source: `${{ inputs.source_sha }}`'
             echo '- Image: `${{ steps.build.outputs.image }}`'
+            echo '- Source-bound runtime tool digest: `${{ needs.tools.outputs.digest }}`'
             echo ''
             echo 'Deployment is intentionally owned by the network-ops control plane; this build runner has no Kubernetes credential.'
           } >> "$GITHUB_STEP_SUMMARY"
