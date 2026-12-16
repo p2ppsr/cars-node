@@ -362,11 +362,9 @@ and completed failed checks replace the cached result immediately. This reduces
 probe latency during ordinary namespace audits without accepting stale health.
 
 The maintained runtime image rebuilds the embedded Helm 4.2.4 and kubectl
-1.34.11 tools with Go 1.26.10 and `golang.org/x/net` 0.62.0 (which requires
-`x/text` 0.43.0). The Go archive SHA-256 is pinned to the publisher's download
-manifest. These address the runtime scan findings without exempting the image
-from its HIGH/CRITICAL gate. See the [Go security report](https://pkg.go.dev/vuln/GO-2026-6611)
-and [Go release history](https://go.dev/doc/devel/release#go1.26.10).
+1.34.11 tools with Go 1.26.12 and `golang.org/x/net` 0.64.0. Both build paths
+pin the Linux amd64 archive SHA-256 from the [Go download manifest](https://go.dev/dl/?mode=json).
+The runtime image must pass the HIGH/CRITICAL check before release.
 
 ### Mainnet header provider
 
