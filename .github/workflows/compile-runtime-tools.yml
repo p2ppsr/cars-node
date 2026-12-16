@@ -1,0 +1,40 @@
+name: Compile CARS runtime tools
+
+on:
+  workflow_call:
+    outputs:
+      digest:
+        value: ${{ jobs.compile.outputs.digest }}
+      artifact:
+        value: ${{ jobs.compile.outputs.artifact }}
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    outputs:
+      digest: ${{ steps.identity.outputs.digest }}
+      artifact: ${{ steps.identity.outputs.artifact }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Compile the pinned Linux amd64 clients
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          docker build --platform linux/amd64 --target runtime-tool-export \
+            --output type=local,dest=runtime-tools .
+      - id: identity
+        run: |
+          digest="$(scripts/k8s/runtime-tools.sh digest)"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "artifact=cars-runtime-tools-$GITHUB_SHA-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: ${{ steps.identity.outputs.artifact }}
+          path: |
+            runtime-tools/helm
+            runtime-tools/kubectl
+          if-no-files-found: error
+          retention-days: 1

@@ -2,6 +2,7 @@
 # Buildah version after OS security updates. Pin the Fedora 44 package
 # available to the runtime stage and verify both the RPM and CLI versions.
 ARG BUILDAH_IMAGE=quay.io/buildah/stable:v1.43.4-immutable@sha256:6f237dd57d662fe3e86e6d5cae018585173913783d3a4480d729fc8b92247487
+ARG CARS_RUNTIME_TOOLS=tools
 
 FROM ${BUILDAH_IMAGE} AS node-tools
 
@@ -82,6 +83,16 @@ RUN cd kubectl && \
     go clean -cache -modcache && \
     rm -rf /usr/local/go /tmp/cars-runtime-tools
 
+# The release runner imports only the two source-built clients from the
+# current workflow. A standalone build still compiles both in this file.
+FROM scratch AS runtime-tool-export
+COPY --from=tools /usr/local/bin/helm /usr/local/bin/kubectl /
+
+FROM node-tools AS imported-tools
+COPY --chmod=0755 runtime-tools/helm runtime-tools/kubectl /usr/local/bin/
+
+FROM ${CARS_RUNTIME_TOOLS} AS selected-tools
+
 FROM ${BUILDAH_IMAGE} AS build
 
 RUN dnf upgrade -y --refresh && \
@@ -89,7 +100,7 @@ RUN dnf upgrade -y --refresh && \
     dnf clean all && \
     rm -rf /var/cache/dnf
 
-COPY --from=tools /usr/local/ /usr/local/
+COPY --from=selected-tools /usr/local/ /usr/local/
 
 WORKDIR /app
 
@@ -113,9 +124,9 @@ RUN dnf upgrade -y --refresh && \
     dnf clean all && \
     rm -rf /var/cache/dnf
 
-COPY --from=tools /usr/local/bin/node /usr/local/bin/node
-COPY --from=tools /usr/local/bin/kubectl /usr/local/bin/kubectl
-COPY --from=tools /usr/local/bin/helm /usr/local/bin/helm
+COPY --from=selected-tools /usr/local/bin/node /usr/local/bin/node
+COPY --from=selected-tools /usr/local/bin/kubectl /usr/local/bin/kubectl
+COPY --from=selected-tools /usr/local/bin/helm /usr/local/bin/helm
 
 WORKDIR /app
 COPY --from=build /app/node_modules ./node_modules

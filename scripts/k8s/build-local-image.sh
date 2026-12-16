@@ -23,8 +23,15 @@ registry_pull="${REGISTRY_PULL:-registry.cars-operator-system.svc.cluster.local:
 push_image="${registry_push}/cars-node:${image_tag}"
 pull_image="${registry_pull}/cars-node:${image_tag}"
 
+runtime_tools=tools
+if [[ "${GITHUB_ACTIONS:-}" == true || -n "${EXPECTED_TOOL_DIGEST:-}" ]]; then
+  scripts/k8s/runtime-tools.sh verify
+  runtime_tools=imported-tools
+fi
+
 docker build \
   --platform linux/amd64 \
+  --build-arg "CARS_RUNTIME_TOOLS=${runtime_tools}" \
   --build-arg "APP_COMMIT=${source_sha}" \
   --build-arg "APP_VERSION=${package_version}" \
   -t "${push_image}" .

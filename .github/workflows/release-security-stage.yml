@@ -14,6 +14,7 @@ on:
       - package-lock.json
       - tools/**
       - .github/workflows/deploy-production-local.yml
+      - .github/workflows/compile-runtime-tools.yml
       - .github/workflows/release-security-stage.yml
 
 permissions:
@@ -36,15 +37,27 @@ jobs:
             --output type=tar,dest=- . | tar --extract --file=-
           jq -e '.bomFormat == "CycloneDX" and (.components | length > 0)' release-sbom.cdx.json >/dev/null
 
+  tools:
+    uses: ./.github/workflows/compile-runtime-tools.yml
+
   runtime:
+    needs: tools
     name: Runtime image security
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ${{ needs.tools.outputs.artifact }}
+          path: runtime-tools
       - name: Build production runtime image
+        env:
+          EXPECTED_TOOL_DIGEST: ${{ needs.tools.outputs.digest }}
         run: |
+          scripts/k8s/runtime-tools.sh verify
           docker build --platform linux/amd64 \
+            --build-arg CARS_RUNTIME_TOOLS=imported-tools \
             --build-arg "APP_COMMIT=${GITHUB_SHA}" \
             --build-arg "APP_VERSION=1.4.0" \
             --tag cars-runtime-security:${GITHUB_SHA} .
