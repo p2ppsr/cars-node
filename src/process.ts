@@ -53,7 +53,9 @@ export async function runCommand(
       ? setTimeout(() => fail(new Error(`Command timed out after ${options.timeoutMs}ms: ${rendered}`)), options.timeoutMs)
       : undefined;
 
-    child.once('exit', (code, signal) => {
+    // The process may exit before its final stdout chunks have reached us.
+    // Wait for the pipes too, especially for the bounded ConfigMap readback.
+    child.once('close', (code, signal) => {
       if (timeout) clearTimeout(timeout);
       if (settled) return;
       settled = true;

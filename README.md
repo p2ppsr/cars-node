@@ -6,6 +6,33 @@ If you’re familiar with the **[CARS CLI](https://github.com/bitcoin-sv/cars-cl
 
 **Deploy Me!** After you check out this README, head on over to [GETTING_STARTED.md](./GETTING_STARTED.md) to follow along for a complete, zero-to-hero deployment exercise!
 
+## Opt-in BitGenius frontend publishing
+
+The operator may reserve single-label hosts under `play.bitgenius.net` for
+one authenticated publisher. Set `CARS_PLAY_PUBLISHER_SHA256` to the lowercase
+SHA-256 of the lowercase compressed public identity key as ASCII. Enable
+`CARS_PLAY_SHARED_TLS=true` only after the shared `bitgenius-play` Gateway,
+`https-play` listener, certificate renewal and exact-route admission controls
+are verified. Both domain assignment and deploy require that publisher. The
+normal TXT, DNS, unique claim, project membership, funding and signed upload
+checks still apply. The exact frontend domain is the opt-in. No CLI flag is
+needed. Platform certificates and other projects keep their existing routing.
+
+With `CARS_PLAY_STATIC_BUNDLES=true`, eligible frontend-only projects mount up
+to 40 files and 256 KiB from a release-owned immutable ConfigMap with the same
+pinned NGINX runtime, serving config, scaling and rollout policy. Other sizes
+and unsupported copy semantics use the ordinary build. The API verifies the
+deployed revision, runtime, mounts and bytes before reporting success. Disable
+the bundle switch to return future releases to image builds with shared TLS.
+
+Keep the namespace, ConfigMap, Helm release Secrets, database and runtime digest
+in scope for backup and restore. Atomic Helm rollback restores prior bundle
+data from release history. Verify the current custom-domain claim and matching
+successful revision before any manual recovery. An address change keeps the
+old play claim until a replacement rolls out. Payment recovery rejects stale
+addresses. Delete through the existing project lifecycle to retire all project
+objects. The wildcard key remains in the Gateway namespace.
+
 ## Table of Contents
 
 1. [What is CARS Node?](#what-is-cars-node)

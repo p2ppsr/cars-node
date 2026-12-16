@@ -1,4 +1,5 @@
 import { createHash } from 'crypto';
+import { playHost } from './play-publisher';
 
 export interface ProjectGatewayOptions {
   projectUuid: string;
@@ -9,6 +10,7 @@ export interface ProjectGatewayOptions {
   backendHost: string;
   frontendCustomDomain?: string | null;
   backendCustomDomain?: string | null;
+  sharedPlayTLS?: boolean;
 }
 
 const SHARED_HTTP_GATEWAY_NAME = 'evans-acme-http01';
@@ -32,6 +34,8 @@ function routeResources(options: ProjectGatewayOptions, gatewayName: string, hos
   const httpsRouteName = gatewayObjectName('route', ingressName, host, 'https');
   const trafficPolicyName = gatewayObjectName('traffic', httpsRouteName);
   const frontendOnly = port === 80 && options.frontendEnabled && !options.backendEnabled;
+  const shared = options.sharedPlayTLS && host === options.frontendCustomDomain;
+  const parent = shared ? 'bitgenius-play\n      namespace: envoy-gateway-system' : gatewayName;
   // Generated backends use Node's five-second HTTP keepalive. Retire an idle
   // Envoy connection first. Set the complete-response budget explicitly;
   // streamIdleTimeout alone leaves Envoy's default15-second request deadline.
@@ -80,8 +84,8 @@ spec:
   parentRefs:
     - group: gateway.networking.k8s.io
       kind: Gateway
-      name: ${gatewayName}
-      sectionName: ${listenerName(host, 'https')}
+      name: ${parent}
+      sectionName: ${shared ? 'https-play' : listenerName(host, 'https')}
   hostnames: [${JSON.stringify(host)}]
   rules:
     - matches:
@@ -133,6 +137,10 @@ spec:
 }
 
 export function buildProjectGatewayResources(options: ProjectGatewayOptions): string {
+  if (options.sharedPlayTLS && (!options.frontendEnabled || options.backendEnabled ||
+      !playHost(options.frontendCustomDomain) || options.frontendHost === options.frontendCustomDomain)) {
+    throw new Error('Shared play TLS requires one exact custom frontend hostname');
+  }
   if (!options.frontendEnabled && !options.backendEnabled) {
     throw new Error('project Gateway requires a frontend or backend');
   }
@@ -165,7 +173,10 @@ export function buildProjectGatewayResources(options: ProjectGatewayOptions): st
     seen.add(record.host);
   }
   const gatewayName = `${options.releaseName}-gateway`;
-  const listeners = records.map(record => `    - name: ${listenerName(record.host, 'https')}
+  // Only the exact HTTPS route moves. The generated platform hostname keeps
+  // independent issuance. No wildcard certificate enters a project namespace.
+  const local = records.filter(record => !options.sharedPlayTLS || record.host !== options.frontendCustomDomain);
+  const listeners = local.map(record => `    - name: ${listenerName(record.host, 'https')}
       hostname: ${JSON.stringify(record.host)}
       port: 443
       protocol: HTTPS

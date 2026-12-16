@@ -1,4 +1,5 @@
 import { Router, Request, Response } from 'express';
+import { isPlayPublisher, playHost, reservedPlayDomain } from '../play-publisher';
 import crypto from 'crypto';
 import logger from '../logger';
 import type { Knex } from 'knex';
@@ -305,7 +306,7 @@ router.post('/:projectId/pay', requireRegisteredUser, requireProject, requirePro
 
     // If balance was negative and now is >=0, re-enable ingress
     if (oldBalance < 0 && newBalance >= 0) {
-        const enabled = await enableIngress(project.project_uuid);
+        const enabled = await enableIngress(db, project.project_uuid);
         if (enabled) { // TODO: This process could be handled better, when re-enabling after delinquency
             await db('logs').insert({
                 project_id: project.id,
@@ -952,6 +953,10 @@ async function handleCustomDomain(
         return res.status(400).json({ error: 'Invalid domain format. Please provide a valid domain (e.g. example.com)' });
     }
     const normalizedDomain = domain.toLowerCase();
+    if (reservedPlayDomain(normalizedDomain) && (process.env.CARS_PLAY_SHARED_TLS !== 'true' || domainType !== 'frontend'
+        || !playHost(normalizedDomain) || !isPlayPublisher(user.identity_key))) {
+        return res.status(403).json({ error: 'This domain is reserved for the authorized play publisher' });
+    }
 
     // The expected TXT record
     const expectedRecord = `cars-project-verification=${project.project_uuid}:${domainType}`;
@@ -987,6 +992,14 @@ async function handleCustomDomain(
         await db.transaction(async trx => {
             const lockedProject = await trx('projects').where({ id: project.id }).forUpdate().first();
             if (!lockedProject) throw new Error('Project disappeared while claiming custom domain');
+            if (lockedProject[updateField] !== normalizedDomain &&
+                (reservedPlayDomain(normalizedDomain) || reservedPlayDomain(lockedProject.frontend_custom_domain))) {
+                const active = await trx('deploys').where({ project_id: project.id })
+                    .whereIn('status', ['uploading', 'processing']).first('id');
+                if (active || lockedProject.deletion_requested_at) {
+                    throw Object.assign(new Error('Wait for project activity to finish before changing the play address'), { statusCode: 409, busy: true });
+                }
+            }
             const existingClaim = await trx('cars_domain_claims').where({ domain: normalizedDomain }).forUpdate().first();
             if (existingClaim && Number(existingClaim.project_id) !== Number(project.id)) {
                 const conflict: any = new Error('Custom domain is already assigned to another project');
@@ -1009,7 +1022,9 @@ async function handleCustomDomain(
             await trx('projects').where({ id: project.id }).update({ [updateField]: normalizedDomain });
             if (previousDomain && previousDomain !== normalizedDomain) {
                 const otherField = domainType === 'frontend' ? 'backend_custom_domain' : 'frontend_custom_domain';
-                if (lockedProject[otherField] !== previousDomain) {
+                // A live play route still serves the old host until the next
+                // successful rollout. Keep its claim throughout failure/rollback.
+                if (lockedProject[otherField] !== previousDomain && !reservedPlayDomain(previousDomain)) {
                     await trx('cars_domain_claims')
                         .where({ domain: previousDomain, project_id: project.id })
                         .del();
@@ -1046,6 +1061,7 @@ CARS System`;
         }, `${domainType.charAt(0).toUpperCase() + domainType.slice(1)} custom domain verified and set`);
     } catch (err: any) {
         if (err?.statusCode === 409) {
+            if (err.busy) return res.status(409).json({ error: err.message });
             return res.status(409).json({ error: 'Custom domain is already assigned to another CARS project' });
         }
         // DNS query failed or some other error
