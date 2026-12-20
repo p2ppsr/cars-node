@@ -42,7 +42,8 @@ export async function authorizePlay(db: Knex, project: {
 // restore a past play address after a rename, or use a superseded creator.
 export async function recoveryRevision(db: Knex, project: any, read: (args: string[]) => Promise<any>) {
   const release = 'cars-project-' + project.project_uuid.slice(0, 24);
-  const values = (revision: number) => read(['get', 'values', release, '--revision', String(revision)]);
+  // The generated values.yaml lives in the chart, not in --set overrides.
+  const values = (revision: number) => read(['get', 'values', release, '--all', '--revision', String(revision)]);
   if (!reservedPlayDomain(project.frontend_custom_domain)) {
     const first = await values(1);
     if (reservedPlayDomain(first?.ingressCustomFrontend) || reservedPlayDomain(first?.ingressCustomBackend)) {
@@ -55,7 +56,7 @@ export async function recoveryRevision(db: Knex, project: any, read: (args: stri
     .map(r => Number(r.revision)).filter(r => Number.isSafeInteger(r) && r > 0).sort((a, b) => b - a);
   for (const revision of successful) {
     const info = await values(revision);
-    if (info?.ingressCustomFrontend !== project.frontend_custom_domain || !info.frontendImage || info.backendImage ||
+    if (info?.playAssetStaging || info?.ingressCustomFrontend !== project.frontend_custom_domain || !info.frontendImage || info.backendImage ||
         !/^[a-f0-9]{32}$/.test(info.playDeploymentId)) continue;
     const deploy = await db('deploys').where({
       project_id: project.id, deployment_uuid: info.playDeploymentId, status: 'succeeded',

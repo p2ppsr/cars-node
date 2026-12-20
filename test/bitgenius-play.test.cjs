@@ -64,11 +64,14 @@ test('payment recovery follows newest successful matching claim, cannot resurrec
       { revision: 3, status: 'superseded' }, { revision: 8, status: 'failed' },
       { revision: 7, status: 'deployed' }, { revision: 5, status: 'superseded' }
     ]
+    assert.ok(args.includes('--all'))
     assert.notEqual(args.at(-1), '8')
     return { ingressCustomFrontend: args.at(-1) === '7' ? 'old.play.bitgenius.net' : host,
       playDeploymentId: deployment, frontendImage: FRONTEND_RUNTIME }
   }
   assert.equal(await recoveryRevision(db, project, read), 5)
+  assert.equal(await recoveryRevision(db, project, async args =>
+    args.at(-1) === '5' ? { ...await read(args), playAssetStaging: true } : read(args)), 3)
   await assert.rejects(recoveryRevision(db, { ...project, frontend_custom_domain: 'new.play.bitgenius.net' }, read), /No verified/)
   await assert.rejects(recoveryRevision(db, { ...project, frontend_custom_domain: 'new.example.org' }, read), /previous play/)
   assert.equal(await recoveryRevision(db, { ...project, frontend_custom_domain: 'new.example.org' }, async () => ({})), 1)
