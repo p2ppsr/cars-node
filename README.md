@@ -25,6 +25,31 @@ and unsupported copy semantics use the ordinary build. The API verifies the
 deployed revision, runtime, mounts and bytes before reporting success. Disable
 the bundle switch to return future releases to image builds with shared TLS.
 
+The experimental `CARS_PLAY_ASSET_BRIDGE=true` option is off by default. Enable
+only after all publishing controllers support it and the project can sustain
+two successive zero-unavailable updates. It adds a second readiness interval
+to eligible edits. It cannot speed up first publication. Each project accepts
+one active upload while enabled. A competing request returns `CARS_PLAY_BUSY`
+before consuming the signed URL.
+
+For an eligible same-origin edit by the same publisher, the first upgrade
+serves the existing document with both generations of versioned JS and CSS.
+After verifying every Ready endpoint and two separate serving nodes, the
+second upgrade serves the new document with the same assets. Only adjacent
+generations are covered. The old paths can expire at the next edit. Changed
+bytes under a reused asset URL, nonstandard layouts, static routing rules and
+large release payloads use ordinary publication without this guarantee. Check
+the deployment log for the selected mode. Verify Gateway convergence and
+cross-generation reads during a private trial before enabling this option.
+
+The two immutable ConfigMaps are part of each overlapping Helm revision.
+History is capped at 20 revisions while enabled. An atomic rollback of the
+second phase restores the previous page with both sets of assets. If a phase
+fails, check current endpoints and claim, then retry with a fresh deployment.
+Recovery excludes intermediate revisions. To retire the option, disable it
+after active uploads complete. The next normal deployment removes the extra
+mounts and ConfigMap and returns to the ordinary history cap.
+
 Keep the namespace, ConfigMap, Helm release Secrets, database and runtime digest
 in scope for backup and restore. Atomic Helm rollback restores prior bundle
 data from release history. Verify the current custom-domain claim and matching

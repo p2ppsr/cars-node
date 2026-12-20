@@ -36,8 +36,9 @@ import {
 } from '../network';
 import { inspectProjectCapabilities, replaceProjectCapabilities } from '../advertisements/registry';
 import { buildProjectGatewayResources } from '../gateway-routes';
-import { authorizePlay } from '../play-publisher';
-import { FRONTEND_RUNTIME, staticBundle, verifyStaticRelease, type StaticBundle } from '../static-bundle';
+import { authorizePlay, playHost } from '../play-publisher';
+import { FRONTEND_RUNTIME, staticBundle, type StaticBundle } from '../static-bundle';
+import { planAssets, prepareAssets, readyAssets, verifyAssets, type AssetPhase } from '../play-assets';
 import { runKubectlRead } from '../kubectl-read';
 import { isPublicDiscoveryRoot } from '../public-discovery-root';
 import { ensureProjectNamespace } from '../namespace-lifecycle';
@@ -245,14 +246,21 @@ export default async (req: Request, res: Response) => {
       return res.status(401).json({ error: `Project balance must be at least 1 satoshi to upload a deployment. Current balance: ${project.balance}` });
     }
 
+    const assetBridge = process.env.CARS_PLAY_STATIC_BUNDLES === 'true' && process.env.CARS_PLAY_ASSET_BRIDGE === 'true';
     const claimedRows = await db.transaction(async trx => {
       const current = await trx('projects').where({ id: project.id }).forUpdate().first();
       if (!current || current.deletion_requested_at) return -1;
       project = current;
+      // Serialize both phases under the existing project-claim protocol. A
+      // competing upload can retry its original unused URL without body loss.
+      if (assetBridge && playHost(current.frontend_custom_domain) &&
+          await trx('deploys').where({ project_id: current.id })
+            .whereIn('status', ['uploading', 'processing']).first('id')) return -2;
       return trx('deploys').where({ id: deploy.id, status: 'pending' }).update({
         status: 'uploading', error_message: null, accepted_at: trx.fn.now(),
       });
     });
+    if (claimedRows === -2) return res.status(409).json({ error: 'Play deployment in progress', code: 'CARS_PLAY_BUSY' });
     if (claimedRows === -1) return res.status(409).json({ error: 'Project deletion is in progress', code: 'CARS_PROJECT_DELETING' });
     if (Number(claimedRows) !== 1) {
       return res.status(409).json({ error: 'Deployment upload URL has already been used' });
@@ -573,14 +581,7 @@ description: A chart to deploy a CARS project
       },
     };
 
-    fs.writeFileSync(path.join(helmDir, 'values.yaml'), JSON.stringify(valuesObj, null, 2));
-
     fs.ensureDirSync(path.join(helmDir, 'templates'));
-    if (bundle) {
-      // Keep the immutable inputs in Helm history for atomic rollback. The
-      // ConfigMap belongs to this release and shares its deletion lifecycle.
-      fs.writeFileSync(path.join(helmDir, 'templates', 'static.yaml'), JSON.stringify(bundle.configMap));
-    }
 
     // _helpers.tpl
     fs.writeFileSync(
@@ -622,9 +623,20 @@ stringData:
     // The old pair still drains only as replacements become available. Keep
     // normal image builds and mixed frontend/backend releases unchanged.
     const startupPeriod = bundle ? 1 : 2;
-    fs.writeFileSync(
-      path.join(helmDir, 'templates', 'deployment.yaml'),
-      `apiVersion: apps/v1
+    const writeDeployment = (step?: AssetPhase) => {
+      const bundle = step?.primary;
+      fs.writeFileSync(path.join(helmDir, 'values.yaml'), JSON.stringify({ ...valuesObj, ...step?.values }, null, 2));
+      if (bundle) {
+        // Both exact immutable inputs belong to the Helm revision. Keep the
+        // deployment ID of the document that is actually published.
+        const retained = path.join(helmDir, 'templates', 'static-previous.yaml');
+        fs.writeFileSync(path.join(helmDir, 'templates', 'static.yaml'), JSON.stringify(bundle.configMap));
+        if (step.retained) fs.writeFileSync(retained, JSON.stringify(step.retained.configMap));
+        else fs.rmSync(retained, { force: true });
+      }
+      fs.writeFileSync(
+        path.join(helmDir, 'templates', 'deployment.yaml'),
+        `apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ include "cars-project.fullname" . }}-deployment${bundle ? '\n  annotations: ' + JSON.stringify(bundle.annotations) : ''}
@@ -887,15 +899,16 @@ ${propagationProviderEnv}        - name: KNEX_URL
         volumeMounts:
         - name: tmp
           mountPath: /tmp
-${bundle ? bundle.mounts.map(m => '        - ' + JSON.stringify(m)).join('\n') : ''}
+${step ? step.mounts.map(m => '        - ' + JSON.stringify(m)).join('\n') : ''}
       {{- end }}
       volumes:
       - name: tmp
         emptyDir:
           sizeLimit: 256Mi
-${bundle ? '      - ' + JSON.stringify(bundle.volume) : ''}
+${step ? step.volumes.map(v => '      - ' + JSON.stringify(v)).join('\n') : ''}
 `
-    );
+      );
+    };
 
     //
     // 14b) HorizontalPodAutoscaler for our app (frontend + backend)
@@ -1492,35 +1505,62 @@ spec:
 `
     );
 
-    await logStep(`Helm chart generated at ${helmDir}`);
-
-    // 15) Deploy with Helm
-    if (play) {
-      await authorizePlay(db, project, deploy.creator_identity_key, frontendEnabled, backendEnabled);
-    }
-    const helmTimeout = process.env.CARS_HELM_TIMEOUT || '20m';
-    await runCommand('helm', [
-      'upgrade', '--install', helmReleaseName, helmDir,
-      // Helm 4 uses server-side apply for upgraded releases. CARS owns the
-      // generated chart, so reclaim fields from historical kubectl repairs
-      // instead of failing every subsequent automated rollout on conflicts.
-      '--namespace', namespace, '--atomic', '--server-side=true', '--force-conflicts', '--timeout', helmTimeout,
-    ], { stdio: 'inherit', timeoutMs: 45 * 60 * 1000 });
-    await logStep(`Helm release ${helmReleaseName} deployed for project ${project.project_uuid}`);
-
-    // 16) Wait for the main deployment to roll out
-    await runCommand('kubectl', [
-      'rollout', 'status', `deployment/${helmReleaseName}-deployment`,
-      '-n', namespace, `--timeout=${helmTimeout}`,
-    ], { stdio: 'inherit', timeoutMs: 45 * 60 * 1000 });
-    if (bundle) {
+    const read = async (names: string[], optional = false) => {
       const result = await runKubectlRead([
-        'get', `deployment/${helmReleaseName}-deployment`, `configmap/${bundle.configMap.metadata.name}`,
-        '-n', namespace, '-o', 'json',
+        'get', ...names, '-n', namespace, '-o', 'json', ...(optional ? ['--ignore-not-found'] : []),
       ], (args, _, timeoutMs) => runCommand('kubectl', args, { timeoutMs }));
-      const { items } = JSON.parse(result);
-      verifyStaticRelease(bundle, items.find(i => i.kind === 'Deployment'), items.find(i => i.kind === 'ConfigMap'));
-      await logStep(`Verified static frontend sha256:${bundle.digest} for release ${deploymentId}`);
+      return optional && !result.trim() ? undefined : JSON.parse(result);
+    };
+    const steps = !bundle ? [undefined] : !assetBridge ? planAssets(bundle) : await prepareAssets(
+      bundle, project.project_uuid, project.frontend_custom_domain, read,
+      async () => JSON.parse(await runCommand('helm',
+        ['get', 'values', helmReleaseName, '--all', '-n', namespace, '-o', 'json'], { timeoutMs: 10000 })),
+      async id => !!await db('deploys').where({
+        project_id: project.id, deployment_uuid: id, creator_identity_key: deploy.creator_identity_key, status: 'succeeded',
+      }).first('id'),
+    );
+    for (const step of steps) {
+      writeDeployment(step);
+      if (step && assetBridge) {
+        const mode = 'playAssetStaging' in step.values ? 'stage' : step.retained ? 'retain previous' : 'single bundle';
+        await logStep(`Play asset mode: ${mode}`);
+      }
+      await logStep(`Helm chart generated at ${helmDir}`);
+
+      // 15) Deploy with Helm
+      if (play) {
+        await authorizePlay(db, project, deploy.creator_identity_key, frontendEnabled, backendEnabled);
+      }
+      const helmTimeout = process.env.CARS_HELM_TIMEOUT || '20m';
+      await runCommand('helm', [
+        'upgrade', '--install', helmReleaseName, helmDir,
+        // Retain room for ten ordinary two-revision edits when opted in.
+        ...(step && assetBridge ? ['--history-max', '20'] : []),
+        // Helm 4 uses server-side apply for upgraded releases. CARS owns the
+        // generated chart, so reclaim fields from historical kubectl repairs
+        // instead of failing every subsequent automated rollout on conflicts.
+        '--namespace', namespace, '--atomic', '--server-side=true', '--force-conflicts', '--timeout', helmTimeout,
+      ], { stdio: 'inherit', timeoutMs: 45 * 60 * 1000 });
+      await logStep(`Helm release ${helmReleaseName} deployed for project ${project.project_uuid}`);
+
+      // 16) Wait for the main deployment to roll out
+      await runCommand('kubectl', [
+        'rollout', 'status', `deployment/${helmReleaseName}-deployment`,
+        '-n', namespace, `--timeout=${helmTimeout}`,
+      ], { stdio: 'inherit', timeoutMs: 45 * 60 * 1000 });
+      if (step) {
+        const { items } = await read([
+          `deployment/${helmReleaseName}-deployment`, ...step.volumes.map(v => 'configmap/' + v.configMap.name),
+        ]);
+        verifyAssets(step, items);
+        if (step.retained) {
+          const [endpoints, pods] = await Promise.all([
+            read(['endpoints/' + helmReleaseName + '-service']), read(['pods', '-l', 'app=' + helmReleaseName]),
+          ]);
+          if (!readyAssets(step, endpoints, pods.items)) throw new Error('Play asset endpoint verification failed');
+        }
+        await logStep(`Verified static frontend sha256:${step.primary.digest} for release ${step.values.playDeploymentId}`);
+      }
     }
     await logStep(`Project ${project.project_uuid}, release ${deploymentId} rolled out successfully.`);
 

@@ -48,6 +48,10 @@ export function staticBundle(directory: string, project: string, deployment: str
   };
   if (!visit() || !['index.html', 'Dockerfile', 'nginx.conf'].every(
     required => entries.some(([name, data]) => name === required && data.length > 0))) return;
+  return assemble(project, deployment, entries, bytes);
+}
+
+function assemble(project: string, deployment: string, entries: [string, string][], bytes: number) {
 
   // File names never become ConfigMap keys. Per-file mounts preserve NGINX's
   // stock files and keep Kubernetes projection symlinks out of the web root.
@@ -81,6 +85,31 @@ export function staticBundle(directory: string, project: string, deployment: str
 }
 
 export type StaticBundle = ReturnType<typeof staticBundle>;
+
+// Recompute the project-bound digest. Never copy a previously recorded mount,
+// volume or path into a new chart on the strength of its annotation alone.
+export function restoreBundle(project: string, deployment: string, paths: string[], configMap: any): StaticBundle {
+  const invalid = () => { throw new Error('Unverified prior static release'); };
+  if (![project, deployment].every(value => /^[0-9a-f]{32}$/.test(value)) ||
+      !Array.isArray(paths) || paths.length > maxFiles || new Set(paths).size !== paths.length ||
+      !['index.html', 'Dockerfile', 'nginx.conf'].every(name => paths.includes(name)) ||
+      configMap?.immutable !== true || Object.keys(configMap.binaryData ?? {}).length !== paths.length) invalid();
+  let bytes = 0;
+  const entries = paths.map((path, index): [string, string] => {
+    if (typeof path !== 'string' || path.length > 220 || path.split('/').length > 7 ||
+        path.split('/').some(part => !/^[a-zA-Z0-9_.@~-]+$/.test(part) || part === '.' ||
+          part.startsWith('..') || /(?:^|\.)(?:dockerignore|containerignore)$/i.test(part))) invalid();
+    const data = configMap.binaryData['f' + index];
+    if (typeof data !== 'string' || Buffer.from(data, 'base64').toString('base64') !== data) invalid();
+    bytes += Buffer.byteLength(data, 'base64');
+    return [path, data];
+  });
+  if (bytes > maxBytes) invalid();
+  const restored = assemble(project, deployment, entries, bytes);
+  if (configMap.metadata?.name !== restored.configMap.metadata.name ||
+      configMap.metadata.annotations?.[digestKey] !== restored.digest) invalid();
+  return restored;
+}
 
 // Verify the actual pair. kubectl rollout status alone can follow a newer
 // revision if a second upload overtakes this one.
