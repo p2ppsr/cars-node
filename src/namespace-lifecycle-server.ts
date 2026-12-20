@@ -288,10 +288,6 @@ function networkPolicyDocument(projectId: string) {
   };
 }
 
-async function apply(document: object): Promise<void> {
-  await runKubectl(['apply', '--server-side', '--field-manager=cars-namespace-lifecycle', '-f', '-'], document);
-}
-
 function bindingIsValid(binding: any, projectId: string): boolean {
   const subjects = binding?.subjects || [];
   return binding?.metadata?.name === bindingName &&
@@ -338,17 +334,26 @@ function networkPolicyIsValid(policy: any, projectId: string): boolean {
     canonicalJson(policy?.spec) === canonicalJson(expected.spec);
 }
 
-async function ensure(projectId: string): Promise<void> {
+export async function ensure(projectId: string, execute: typeof runKubectl = runKubectl): Promise<void> {
+  const apply = (document: object) =>
+    execute(['apply', '--server-side', '--field-manager=cars-namespace-lifecycle', '-f', '-'], document);
   await apply(namespaceDocument(projectId));
   await apply(bindingDocument(projectId));
   await apply(networkPolicyDocument(projectId));
-  const raw = await runKubectl(['-n', namespaceName(projectId), 'get', 'rolebinding', bindingName, '-o', 'json']);
-  if (!bindingIsValid(JSON.parse(raw), projectId)) {
-    throw new Error(`RoleBinding verification failed for ${namespaceName(projectId)}`);
+  // Keep admission and field ownership checks serial. Both objects must be
+  // read back after the last write, even when one verification fails.
+  const namespace = namespaceName(projectId);
+  const [binding, policy] = await Promise.allSettled([
+    execute(['-n', namespace, 'get', 'rolebinding', bindingName, '-o', 'json']),
+    execute(['-n', namespace, 'get', 'networkpolicy', networkPolicyName, '-o', 'json']),
+  ]);
+  if (binding.status === 'rejected') throw binding.reason;
+  if (!bindingIsValid(JSON.parse(binding.value), projectId)) {
+    throw new Error(`RoleBinding verification failed for ${namespace}`);
   }
-  const policyRaw = await runKubectl(['-n', namespaceName(projectId), 'get', 'networkpolicy', networkPolicyName, '-o', 'json']);
-  if (!networkPolicyIsValid(JSON.parse(policyRaw), projectId)) {
-    throw new Error(`NetworkPolicy verification failed for ${namespaceName(projectId)}`);
+  if (policy.status === 'rejected') throw policy.reason;
+  if (!networkPolicyIsValid(JSON.parse(policy.value), projectId)) {
+    throw new Error(`NetworkPolicy verification failed for ${namespace}`);
   }
 }
 
