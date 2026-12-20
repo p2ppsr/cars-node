@@ -618,6 +618,10 @@ stringData:
     //
     // 14a) Main Deployment for our app (frontend + backend)
     //
+    // The bounded, immutable frontend can start both replacements together.
+    // The old pair still drains only as replacements become available. Keep
+    // normal image builds and mixed frontend/backend releases unchanged.
+    const startupPeriod = bundle ? 1 : 2;
     fs.writeFileSync(
       path.join(helmDir, 'templates', 'deployment.yaml'),
       `apiVersion: apps/v1
@@ -634,7 +638,7 @@ spec:
   strategy:
     type: RollingUpdate
     rollingUpdate:
-      maxSurge: 1
+      maxSurge: ${bundle ? 2 : 1}
       maxUnavailable: 0
   selector:
     matchLabels:
@@ -676,7 +680,7 @@ spec:
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
-          whenUnsatisfiable: DoNotSchedule
+          whenUnsatisfiable: DoNotSchedule${bundle ? '\n          minDomains: 2' : ''}
           # Count only this ReplicaSet revision. Counting terminating pods from
           # the previous revision can legally place both replacements on one
           # node before the old replica disappears.
@@ -851,8 +855,8 @@ ${propagationProviderEnv}        - name: KNEX_URL
           httpGet:
             path: /
             port: {{ .Values.frontendPort }}
-          failureThreshold: 30
-          periodSeconds: 2
+          failureThreshold: ${60 / startupPeriod}
+          periodSeconds: ${startupPeriod}
           timeoutSeconds: 1
         readinessProbe:
           httpGet:
