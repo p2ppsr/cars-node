@@ -43,6 +43,10 @@ export async function extractTarGz(
 ): Promise<{ entries: number; expandedBytes: number }> {
   await fs.remove(destination);
   await fs.ensureDir(destination, 0o700);
+  // Kubernetes fsGroup makes a volume root setgid. Linux then adds setgid
+  // to each new subdirectory despite mkdir's mode. Enforce the requested
+  // private root before creating any children so assets really are 0755.
+  await fs.chmod(destination, 0o700);
 
   const extractor = tar.extract();
   const input = fs.createReadStream(archivePath);

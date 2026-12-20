@@ -126,6 +126,14 @@ test('Create tar archives with explicit asset directories qualify after extracti
   const { extractTarGz } = require('../dist/src/archive')
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cars-static-archive-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  // Model the Linux fsGroup workspace used by the API, not just its umask.
+  // Check actual inheritance first so the regression cannot silently skip.
+  if (process.platform === 'linux') {
+    fs.chmodSync(root, 0o2700)
+    const child = path.join(root, 'inheritance')
+    fs.mkdirSync(child, 0o700)
+    assert.equal(fs.statSync(child).mode & 0o7777, 0o2700)
+  }
   for (const [fileCount, bytes] of [[7, 161485], [8, 192070]]) {
     const pack = require('tar-stream').pack()
     const tgz = path.join(root, 'deploy.tgz')
@@ -157,6 +165,9 @@ test('Create tar archives with explicit asset directories qualify after extracti
     const previousMask = process.umask(0o022)
     try { await extractTarGz(tgz, destination) } finally { process.umask(previousMask) }
     const frontend = path.join(destination, 'frontend')
+    assert.equal(fs.statSync(destination).mode & 0o7777, 0o700)
+    assert.equal(fs.statSync(frontend).mode & 0o7777, 0o755)
+    assert.equal(fs.statSync(path.join(frontend, 'assets')).mode & 0o7777, 0o755)
     for (const [file, value] of Object.entries(generated)) {
       fs.writeFileSync(path.join(frontend, file), value)
       fs.chmodSync(path.join(frontend, file), 0o644)
@@ -199,6 +210,11 @@ test('ambiguous COPY input, oversized bundles and unusual modes fall back, links
     assert.equal(build(), undefined)
     fs.unlinkSync(path.join(root, invalid))
   }
+  for (const mode of [0o775, 0o2755, 0o1755]) {
+    fs.chmodSync(path.join(root, 'assets'), mode)
+    assert.equal(build(), undefined)
+  }
+  fs.chmodSync(path.join(root, 'assets'), 0o755)
   fs.chmodSync(path.join(root, 'index.html'), 0o700)
   assert.equal(build(), undefined)
   fs.chmodSync(path.join(root, 'index.html'), 0o644)
