@@ -2,6 +2,7 @@ const assert = require('node:assert/strict')
 const test = require('node:test')
 
 const {
+  ensure,
   namespaceDocument,
   bindingDocument,
   networkPolicyDocument,
@@ -143,4 +144,75 @@ test('kubectl timeout remains a failure when SIGTERM exits zero', async t => {
   const { runKubectl } = require('../dist/src/namespace-lifecycle-server.js')
   await assert.rejects(runKubectl(['get', 'namespaces'], undefined, 5), /timed out after 5ms/)
   assert.deepEqual(signals, ['SIGTERM'])
+})
+
+test('ensure applies in order, then overlaps only the exact namespaced readbacks', async () => {
+  const namespace = namespaceDocument(projectId)
+  const binding = bindingDocument(projectId)
+  const policy = networkPolicyDocument(projectId)
+  const commands = []
+  const pending = []
+  const run = ensure(projectId, (args, body) => {
+    commands.push({ args, body })
+    return new Promise(resolve => pending.push(resolve))
+  })
+  const tick = () => new Promise(resolve => setImmediate(resolve))
+  const apply = ['apply', '--server-side', '--field-manager=cars-namespace-lifecycle', '-f', '-']
+  for (const [index, body] of [namespace, binding, policy].entries()) {
+    assert.equal(commands.length, index + 1)
+    assert.deepEqual(commands[index], { args: apply, body })
+    pending[index]('')
+    await tick()
+  }
+  assert.deepEqual(commands.slice(3), [
+    { args: ['-n', namespace.metadata.name, 'get', 'rolebinding', binding.metadata.name, '-o', 'json'], body: undefined },
+    { args: ['-n', namespace.metadata.name, 'get', 'networkpolicy', policy.metadata.name, '-o', 'json'], body: undefined },
+  ])
+  pending[4](JSON.stringify(policy))
+  pending[3](JSON.stringify(binding))
+  await run
+})
+
+test('ensure stops on an invalid project or failed admission without starting later operations', async () => {
+  let calls = 0
+  await assert.rejects(ensure('malformed', async () => { calls++ }), /Invalid CARS project id/)
+  assert.equal(calls, 0)
+  for (const failure of [1, 2, 3]) {
+    calls = 0
+    await assert.rejects(ensure(projectId, async () => {
+      if (++calls === failure) throw new Error('admission denied')
+    }), /admission denied/)
+    assert.equal(calls, failure)
+  }
+})
+
+test('ensure rejects failed reads, malformed responses and drift in either object', async () => {
+  for (const type of ['rolebinding', 'networkpolicy']) {
+    for (const mode of ['denied', 'truncated', 'drift']) {
+      const error = mode === 'denied' ? /forbidden/ : mode === 'truncated' ? SyntaxError :
+        type === 'rolebinding' ? /RoleBinding verification failed/ : /NetworkPolicy verification failed/
+      await assert.rejects(ensure(projectId, async args => {
+        if (args[0] === 'apply') return ''
+        if (args[3] === type) {
+          if (mode === 'denied') throw new Error('forbidden')
+          return mode === 'truncated' ? '{' : '{}'
+        }
+        return JSON.stringify(args[3] === 'rolebinding' ? bindingDocument(projectId) : networkPolicyDocument(projectId))
+      }), error)
+    }
+  }
+})
+
+test('ensure waits for both reads and retains the first role binding failure', async () => {
+  let settlePolicy
+  let done = false
+  const check = assert.rejects(ensure(projectId, async args => {
+    if (args[0] === 'apply') return ''
+    if (args[3] === 'rolebinding') throw new Error('binding unavailable')
+    return new Promise((resolve, reject) => { settlePolicy = () => reject(new Error('policy unavailable')) })
+  }), /binding unavailable/).then(() => { done = true })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(done, false)
+  settlePolicy()
+  await check
 })
