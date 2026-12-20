@@ -940,6 +940,49 @@ router.post('/:projectId/logs/resource/:resource', requireRegisteredUser, requir
     }
 });
 
+// A new Play name may still be absent from a recursive cache. Both owned
+// nameservers use this one service. Never change the process-wide resolver.
+async function playDnsProof(host: string, proofHost: string, expected: string) {
+    const resolver = new dns.Resolver({ timeout: 850, tries: 1 });
+    // Distinguish a missing owner from a present owner with no such record.
+    const records = async <T>(query: Promise<T[]>): Promise<T[] | null> => {
+        try { return await query; }
+        catch (error: any) {
+            if (error.code === 'ENOTFOUND') return null;
+            if (error.code === 'ENODATA') return [];
+            throw error;
+        }
+    };
+    try {
+        resolver.setServers(['64.6.44.5']);
+        const [txt, a, aaaa, alias, proofAlias] = await Promise.all([
+            records(resolver.resolveTxt(proofHost)), records(resolver.resolve4(host)), records(resolver.resolve6(host)),
+            records(resolver.resolveCname(host)), records(resolver.resolveCname(proofHost))
+        ]);
+        // Never follow aliases or accept contradictory responses about the
+        // same owner. One TXT record may contain several character strings.
+        if (alias?.length || proofAlias?.length || aaaa?.length ||
+            (a === null) !== (aaaa === null) || (a === null) !== (alias === null) ||
+            (txt === null) !== (proofAlias === null) ||
+            (a?.length && (a.length !== 1 || a[0] !== '64.6.44.2')) ||
+            (txt?.length && (txt.length !== 1 || txt[0].join('') !== expected))) return 'conflict';
+        return a?.length && txt?.length ? 'verified' : 'missing';
+    } catch {
+        resolver.cancel();
+        return 'unavailable';
+    }
+}
+
+async function verifyPlayDns(host: string, proofHost: string, expected: string): Promise<boolean> {
+    const started = Date.now();
+    for (let attempt = 1; attempt <= 2; attempt++) {
+        const outcome = await playDnsProof(host, proofHost, expected);
+        logger.info({ attempt, outcome, elapsedMs: Date.now() - started }, 'Play authoritative DNS verification');
+        if (outcome !== 'missing') return outcome === 'verified';
+    }
+    return false;
+}
+
 /**
  * Helper to validate and set a custom domain (for either frontend or backend).
  * This function:
@@ -966,7 +1009,8 @@ async function handleCustomDomain(
         return res.status(400).json({ error: 'Invalid domain format. Please provide a valid domain (e.g. example.com)' });
     }
     const normalizedDomain = domain.toLowerCase();
-    if (reservedPlayDomain(normalizedDomain) && (process.env.CARS_PLAY_SHARED_TLS !== 'true' || domainType !== 'frontend'
+    const play = reservedPlayDomain(normalizedDomain);
+    if (play && (process.env.CARS_PLAY_SHARED_TLS !== 'true' || domainType !== 'frontend'
         || !playHost(normalizedDomain) || !isPlayPublisher(user.identity_key))) {
         return res.status(403).json({ error: 'This domain is reserved for the authorized play publisher' });
     }
@@ -976,26 +1020,27 @@ async function handleCustomDomain(
     const verificationHost = `cars_project.${normalizedDomain}`;
 
     try {
-        // Lookup TXT records
-        const txtRecords = await dns.resolveTxt(verificationHost);
-
-        // Flatten and search for our record
-        const found = txtRecords.some(recordSet => recordSet.includes(expectedRecord));
+        const authoritative = play && process.env.CARS_PLAY_AUTHORITATIVE_DNS === 'true';
+        const found = authoritative
+            ? await verifyPlayDns(normalizedDomain, verificationHost, expectedRecord)
+            : (await dns.resolveTxt(verificationHost)).some(recordSet => recordSet.includes(expectedRecord));
         if (!found) {
             // Not found, return instructions
             const instructions = `Please create a DNS TXT record at:\n\n  ${verificationHost}\n\nWith the exact value:\n\n  ${expectedRecord}\n\nOnce this TXT record is in place, please try again.`;
             return res.status(400).json({ error: 'DNS verification failed', instructions });
         }
 
-        const [ipv4Records, ipv6Records] = await Promise.all([
-            dns.resolve4(normalizedDomain).catch(() => []),
-            dns.resolve6(normalizedDomain).catch(() => [])
-        ]);
-        if (ipv4Records.length === 0 && ipv6Records.length === 0) {
-            return res.status(400).json({
-                error: 'Domain does not resolve',
-                instructions: `Please point ${normalizedDomain} at the CARS ingress before enabling it as a custom ${domainType} domain.`
-            });
+        if (!authoritative) {
+            const [ipv4Records, ipv6Records] = await Promise.all([
+                dns.resolve4(normalizedDomain).catch(() => []),
+                dns.resolve6(normalizedDomain).catch(() => [])
+            ]);
+            if (ipv4Records.length === 0 && ipv6Records.length === 0) {
+                return res.status(400).json({
+                    error: 'Domain does not resolve',
+                    instructions: `Please point ${normalizedDomain} at the CARS ingress before enabling it as a custom ${domainType} domain.`
+                });
+            }
         }
 
         // Atomically claim the hostname across frontend and backend routes. A
