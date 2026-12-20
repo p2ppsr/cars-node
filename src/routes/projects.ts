@@ -591,11 +591,33 @@ router.post('/:projectId/webui/config', requireRegisteredUser, requireProject, r
 /**
  * Get project info
  * Returns billing info, SSL, custom domains, web UI config, etc.
+ * The optional publication view returns only identity, network, balance
+ * and custom domains from the already authorized project record.
  */
 router.post('/:projectId/info', requireRegisteredUser, requireProject, requireProjectAdmin, async (req: Request, res: Response) => {
     const project = (req as any).project;
 
     try {
+        const billingInfo = {
+            balance: Number(project.balance)
+        };
+
+        const customDomains = {
+            frontend: project.frontend_custom_domain || null,
+            backend: project.backend_custom_domain || null
+        };
+
+        // A publication needs fresh authorization, billing and address data.
+        // This narrow view makes no assertion about deployment health.
+        if (req.body?.view === 'publication') {
+            return res.json({
+                id: project.project_uuid,
+                network: project.network,
+                billing: billingInfo,
+                customDomains,
+            });
+        }
+
         const health = await collectProjectHealth(project.project_uuid, { includeRemoteBackendHealth: false });
         const status = {
             online: health.online,
@@ -606,15 +628,6 @@ router.post('/:projectId/info', requireRegisteredUser, requireProject, requirePr
                 ssl: Boolean(health.hosts.frontend || health.hosts.backend)
             },
             deploymentId: health.deploymentId
-        };
-
-        const billingInfo = {
-            balance: Number(project.balance)
-        };
-
-        const customDomains = {
-            frontend: project.frontend_custom_domain || null,
-            backend: project.backend_custom_domain || null
         };
 
         const webUIConfig = project.web_ui_config ? JSON.parse(project.web_ui_config) : null;
