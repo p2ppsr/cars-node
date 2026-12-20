@@ -120,6 +120,54 @@ function fixture(t) {
   return { root, files, put, build: () => staticBundle(root, uuid, deployment) }
 }
 
+test('Create tar archives with explicit asset directories qualify after extraction and runtime generation', async t => {
+  const { pipeline } = require('node:stream/promises')
+  const { createGzip } = require('node:zlib')
+  const { extractTarGz } = require('../dist/src/archive')
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cars-static-archive-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  for (const [fileCount, bytes] of [[7, 161485], [8, 192070]]) {
+    const pack = require('tar-stream').pack()
+    const tgz = path.join(root, 'deploy.tgz')
+    const writing = pipeline(pack, createGzip(), fs.createWriteStream(tgz))
+    for (const name of ['./', './frontend/', './frontend/assets/']) {
+      pack.entry({ name, type: 'directory', mode: 0o755 })
+    }
+    pack.entry({ name: './deployment-info.json' }, JSON.stringify({ configs: [{
+      provider: 'CARS', projectID: uuid, network: 'mainnet', deploy: ['frontend'], frontendHostingMethod: 'HTTPS'
+    }] }))
+    const generated = {
+      'nginx.conf': frontendNginxConfig(8080),
+      Dockerfile: 'FROM ' + FRONTEND_RUNTIME + '\nCOPY nginx.conf /etc/nginx/conf.d/default.conf\nCOPY . /usr/share/nginx/html\nEXPOSE 8080'
+    }
+    const files = {
+      'index.html': '<main>Example</main>', 'manifest.json': '{}', 'logo.ico': Buffer.from([0, 255]),
+      'assets/index-ABC12345.css': 'body{}', ...(fileCount === 8 ? { 'favicon.svg': '<svg/>' } : {})
+    }
+    const used = Object.values({ ...files, ...generated }).reduce((n, value) => n + Buffer.byteLength(value), 0)
+    files['assets/index-XYZ12345.js'] = Buffer.alloc(bytes - used, 32)
+    for (const [file, value] of Object.entries(files)) {
+      pack.entry({ name: './frontend/' + file, type: 'file', mode: 0o644 }, value)
+    }
+    pack.finalize()
+    await writing
+    const destination = path.join(root, 'extracted')
+    // Match the deployed CARS extraction environment, including on machines
+    // whose interactive shell uses a more restrictive umask.
+    const previousMask = process.umask(0o022)
+    try { await extractTarGz(tgz, destination) } finally { process.umask(previousMask) }
+    const frontend = path.join(destination, 'frontend')
+    for (const [file, value] of Object.entries(generated)) {
+      fs.writeFileSync(path.join(frontend, file), value)
+      fs.chmodSync(path.join(frontend, file), 0o644)
+    }
+    const bundle = staticBundle(frontend, uuid, deployment)
+    assert.equal(bundle.bytes, bytes)
+    assert.equal(Object.keys(bundle.configMap.binaryData).length, fileCount)
+    assert.equal(staticBundle(frontend, uuid, '3'.repeat(32)).digest, bundle.digest)
+  }
+})
+
 test('bounded binary bundle retains every path, bytes, NGINX config and permissions, disjoint across projects', t => {
   const { root, files, put, build } = fixture(t)
   const first = build()

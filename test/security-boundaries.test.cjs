@@ -81,7 +81,7 @@ test('release source removes shell builds and separates the build controller', (
   assert.match(upload, /extractTarGz/);
   assert.match(upload, /maxUnavailable: 0/);
   assert.match(upload, /topologySpreadConstraints:[\s\S]*matchLabelKeys:[\s\S]*- pod-template-hash/);
-  assert.match(upload, /startupProbe:[\s\S]*httpGet:[\s\S]*failureThreshold: 30/);
+  assert.match(upload, /startupProbe:[\s\S]*httpGet:[\s\S]*failureThreshold: \$\{60 \/ startupPeriod\}/);
   assert.match(upload, /requests:[\s\S]*cpu: 50m[\s\S]*memory: 256Mi[\s\S]*limits:[\s\S]*memory: 2Gi/);
   assert.match(upload, /requests:[\s\S]*cpu: 50m[\s\S]*memory: 64Mi[\s\S]*limits:[\s\S]*memory: 512Mi/);
   assert.match(upload, /'--atomic', '--server-side=true', '--force-conflicts', '--timeout'/);
@@ -115,7 +115,8 @@ test('frontend-only readiness follows startup promptly and retains availability 
   const upload = fs.readFileSync(path.join(__dirname, '..', 'src', 'routes', 'upload.ts'), 'utf8');
   const frontend = upload.slice(upload.indexOf('- name: frontend\n        image:'));
   assert.match(frontend, /preStop:\s+sleep:\s+seconds: 30/);
-  assert.match(frontend, /startupProbe:\s+httpGet:\s+path: \/\s+port: {{ \.Values.frontendPort }}\s+failureThreshold: 30\s+periodSeconds: 2/);
+  assert.match(upload, /const startupPeriod = bundle \? 1 : 2;/);
+  assert.match(frontend, /startupProbe:\s+httpGet:\s+path: \/\s+port: {{ \.Values.frontendPort }}\s+failureThreshold: \$\{60 \/ startupPeriod\}\s+periodSeconds: \$\{startupPeriod\}/);
   const readiness = frontend.slice(frontend.indexOf('readinessProbe:'), frontend.indexOf('livenessProbe:'));
   assert.match(readiness, /httpGet:\s+path: \/\s+port: {{ \.Values.frontendPort }}/);
   assert.match(readiness, /{{- if \.Values.backendImage }}\s+initialDelaySeconds: 5\s+periodSeconds: 10/);
@@ -123,7 +124,8 @@ test('frontend-only readiness follows startup promptly and retains availability 
   assert.doesNotMatch(standalone, /initialDelaySeconds/);
   assert.match(standalone, /periodSeconds: 2\s+failureThreshold: 15/);
   assert.match(upload, /minReadySeconds: 10/);
-  assert.match(upload, /maxSurge: 1\s+maxUnavailable: 0/);
+  assert.match(upload, /maxSurge: \$\{bundle \? 2 : 1\}\s+maxUnavailable: 0/);
+  assert.match(upload, /whenUnsatisfiable: DoNotSchedule\$\{bundle \? '\\n\s+minDomains: 2' : ''\}/);
 });
 
 test('deployment scratch paths are opaque and bound to both tenant identifiers', () => {
