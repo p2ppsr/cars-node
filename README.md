@@ -18,6 +18,15 @@ normal TXT, DNS, unique claim, project membership, funding and signed upload
 checks still apply. The exact frontend domain is the opt-in. No CLI flag is
 needed. Platform certificates and other projects keep their existing routing.
 
+`CARS_PLAY_AUTHORITATIVE_DNS=true` opts only that publisher's Play frontend
+assignments into direct proof checks. First verify that every API replica
+can reach the owned authority at `64.6.44.5` over UDP and TCP port 53.
+A single project TXT record and a single A record for `64.6.44.2` are
+required. Aliases, IPv6 addresses, conflicting records and resolver errors
+block assignment. Missing records get at most one fresh check. Leave the
+switch unset or disable it to use the usual recursive verification. Other
+domains always use the recursive path.
+
 With `CARS_PLAY_STATIC_BUNDLES=true`, eligible frontend-only projects mount up
 to 40 files and 256 KiB from a release-owned immutable ConfigMap with the same
 pinned NGINX runtime, serving config, scaling and rollout policy. Other sizes
