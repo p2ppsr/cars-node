@@ -1,3 +1,4 @@
+import { canUpload } from '../billing-policy';
 import { Request, Response } from 'express';
 import fs from 'fs-extra';
 import path from 'path';
@@ -241,16 +242,13 @@ export default async (req: Request, res: Response) => {
       }
     }
 
-    // 4) Check project balance before accepting the upload body.
-    if (project.balance < 1) {
-      return res.status(401).json({ error: `Project balance must be at least 1 satoshi to upload a deployment. Current balance: ${project.balance}` });
-    }
-
+    // 4) Check the current billing policy inside the upload claim, before reading the body.
     const assetBridge = process.env.CARS_PLAY_STATIC_BUNDLES === 'true' && process.env.CARS_PLAY_ASSET_BRIDGE === 'true';
     const claimedRows = await db.transaction(async trx => {
       const current = await trx('projects').where({ id: project.id }).forUpdate().first();
       if (!current || current.deletion_requested_at) return -1;
       project = current;
+      if (!await canUpload(trx, current)) return -3;
       // Serialize both phases under the existing project-claim protocol. A
       // competing upload can retry its original unused URL without body loss.
       if (assetBridge && playHost(current.frontend_custom_domain) &&
@@ -260,6 +258,9 @@ export default async (req: Request, res: Response) => {
         status: 'uploading', error_message: null, accepted_at: trx.fn.now(),
       });
     });
+    if (claimedRows === -3) {
+      return res.status(401).json({ error: `Project balance must be at least 1 satoshi to upload a deployment. Current balance: ${project.balance}` });
+    }
     if (claimedRows === -2) return res.status(409).json({ error: 'Play deployment in progress', code: 'CARS_PLAY_BUSY' });
     if (claimedRows === -1) return res.status(409).json({ error: 'Project deletion is in progress', code: 'CARS_PROJECT_DELETING' });
     if (Number(claimedRows) !== 1) {

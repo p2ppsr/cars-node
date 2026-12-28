@@ -1,3 +1,4 @@
+import { getPolicy } from '../billing-policy';
 import { WalletInterface, PrivateKey, P2PKH, PublicKey, InternalizeActionArgs, CachedKeyDeriver } from '@bsv/sdk';
 import type { Knex } from 'knex';
 import { walletServiceOptions } from './wallet-services';
@@ -100,7 +101,8 @@ export async function checkAndFundProjectKeys(db: Knex, wallets: ProjectWallets)
     const projects = await db('projects')
         .select('projects.*')
         .whereNull('deletion_requested_at')
-        .where('balance', '>', 0);
+        .where('balance', '>', 0)
+        .whereNotIn('projects.id', db('project_billing').where({ disabled: true }).select('project_id'));
 
     for (const project of projects) {
         try {
@@ -113,6 +115,9 @@ export async function checkAndFundProjectKeys(db: Knex, wallets: ProjectWallets)
                 const neededAmount = 500 - balance;
                 const fundingAmount = Math.min(neededAmount, project.balance);
                 if (fundingAmount <= 100) continue;
+                // Recheck after remote wallet inspection. A transfer already
+                // submitted still settles against its original cash balance.
+                if ((await getPolicy(db, project.id)).disabled) continue;
                 const sourceWallet = walletForProjectNetwork(wallets, network);
 
                 const funded = await fundKey(

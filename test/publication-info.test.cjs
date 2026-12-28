@@ -22,6 +22,7 @@ async function fixture(t) {
   app.use(express.json())
   const records = {
     users: { identity_key: account }, projects: { ...project },
+    billing_defaults: { id: 1, rate_overrides: { cpu: 1, mem: 2, disk: 3, net: 4 } },
     project_admins: { project_id: project.id, identity_key: account }
   }
   const reads = []
@@ -56,19 +57,22 @@ test('publication reads current project data with all three authorization checks
   records.projects.web_ui_config = 'unused even if malformed'
   const body = { view: 'publication', network: 'testnet', id: 'forged', balance: 99 }
   assert.deepEqual(await request(body), [200, {
-    id, network: 'mainnet', billing: { balance: 10000.125 },
+    id, network: 'mainnet', billing: { balance: 10000.125, disabled: false, fundingExempt: false, serviceCreditSats: 0, discountBps: 0 },
     customDomains: { frontend: 'example.test', backend: null }
   }])
   assert.deepEqual(reads, [
     { table: 'users', where: { identity_key: account } },
     { table: 'projects', where: { project_uuid: id } },
-    { table: 'project_admins', where: { project_id: project.id, identity_key: account } }
+    { table: 'project_admins', where: { project_id: project.id, identity_key: account } },
+    { table: 'project_billing', where: { project_id: project.id } },
+    { table: 'billing_defaults', where: { id: 1 } }
   ])
+  records.project_billing = { project_id: project.id, disabled: 1, rate_overrides: {}, service_credit_sats: '99', discount_bps: 55 }
   Object.assign(records.projects, {
     frontend_custom_domain: '', backend_custom_domain: 'api.example.test', balance: '0', network: 'teratestnet'
   })
   assert.deepEqual(await request(body), [200, {
-    id, network: 'teratestnet', billing: { balance: 0 },
+    id, network: 'teratestnet', billing: { balance: 0, disabled: true, fundingExempt: true, serviceCreditSats: 99, discountBps: 55 },
     customDomains: { frontend: null, backend: 'api.example.test' }
   }])
   assert.equal(collector.mock.callCount(), 0)
@@ -94,7 +98,7 @@ test('default info keeps live health and its failure behavior for unrecognized v
   assert.equal(info.status.online, true)
   assert.equal(info.sslEnabled, true)
   assert.deepEqual(info.webUIConfig, { title: 'normal' })
-  assert.deepEqual(info.billing, { balance: 10000.125 })
+  assert.deepEqual(info.billing, { balance: 10000.125, disabled: false, fundingExempt: false, serviceCreditSats: 0, discountBps: 0, rates: { cpu: 1, mem: 2, disk: 3, net: 4 } })
   assert.deepEqual(info.customDomains, { frontend: 'example.test', backend: null })
   collector.mock.mockImplementation(async () => { throw Error('unavailable') })
   const [failed, result] = await request({view: 'other'})

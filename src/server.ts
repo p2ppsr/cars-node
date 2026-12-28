@@ -2,6 +2,7 @@ import 'express-async-errors';
 import express from 'express';
 import crypto from 'node:crypto';
 import db from './db';
+import { guardTopUp } from './billing-policy';
 import logger from './logger';
 import { createAuthMiddleware } from '@bsv/auth-express-middleware';
 import { createPaymentMiddleware } from '@bsv/payment-express-middleware';
@@ -101,7 +102,7 @@ function sanitizeForLog(value: any): any {
 }
 
 function topUpAmountFromRequest(req: any) {
-    if (!req.path.startsWith('/api/v1/project/') || !req.path.endsWith('/pay')) {
+    if (req.method !== 'POST' || !/^\/api\/v1\/project\/[a-f0-9]{32}\/pay\/?$/i.test(req.path)) {
         return 0;
     }
     const amount = Number(req.body?.amount);
@@ -386,6 +387,8 @@ async function main() {
         //     certifiers: ['02cf6cdf466951d8dfc9e7c9367511d0007ed6fba35ed42d425cc412fd6cfd4a17']
         // }
     }));
+
+    app.post(['/api/v1/project/:projectId/pay', '/api/v1/project/:projectId/pay/quote'], guardTopUp);
 
     // Payment middleware charges capped top-up chunks only. Larger balance fills are split by the CLI.
     app.use(createPaymentMiddleware({

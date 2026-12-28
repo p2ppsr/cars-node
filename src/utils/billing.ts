@@ -2,19 +2,7 @@ import logger from '../logger';
 import { sendThresholdEmail } from './email';
 import axios from 'axios';
 import db from '../db';
-
-function billingRate(name: string, fallback: number): number {
-    const value = Number.parseInt(process.env[name] || String(fallback), 10);
-    if (!Number.isSafeInteger(value) || value < 0 || value > 1_000_000_000) {
-        throw new Error(`${name} must be a non-negative integer no greater than 1000000000`);
-    }
-    return value;
-}
-
-const CPU_RATE_PER_CORE_5MIN = billingRate('CPU_RATE_PER_CORE_5MIN', 1000);
-const MEM_RATE_PER_GB_5MIN = billingRate('MEM_RATE_PER_GB_5MIN', 500);
-const DISK_RATE_PER_GB_5MIN = billingRate('DISK_RATE_PER_GB_5MIN', 10);
-const NET_RATE_PER_GB_5MIN = billingRate('NET_RATE_PER_GB_5MIN', 200);
+import { meterProject } from '../billing-policy';
 
 // Prometheus URL
 const PROMETHEUS_URL = process.env.PROMETHEUS_URL || 'http://prometheus-kube-prometheus-stack-prometheus.monitoring.svc.cluster.local:9090';
@@ -92,91 +80,33 @@ export async function billProjects() {
             const diskGB = diskBytes / (1024 * 1024 * 1024);
             const netGB = networkBytes / (1024 * 1024 * 1024);
 
-            // CPU cores are already in "cores" not millicores due to rate calculation
-            // CPU usage from Prometheus rate is average cores used over the last 5m.
+            const result = await meterProject(db, project.id, {
+                cpu: cpuCores, mem: memGB, disk: diskGB, net: netGB,
+            });
+            if (!result || !result.metadata.billedSats) continue;
+            const { oldBalance: lockedOldBalance, newBalance, metadata } = result;
+            logger.info({ project_uuid: project.project_uuid, ...metadata, newBalance }, 'Billed project');
 
-            const cpuCost = Math.ceil(cpuCores * CPU_RATE_PER_CORE_5MIN);
-            const memCost = Math.ceil(memGB * MEM_RATE_PER_GB_5MIN);
-            const diskCost = Math.ceil(diskGB * DISK_RATE_PER_GB_5MIN);
-            const netCost = Math.ceil(netGB * NET_RATE_PER_GB_5MIN);
+            // Check thresholds
+            const notifiedThresholds = [];
+            const crossed = getCrossedThresholds(lockedOldBalance, newBalance, notifiedThresholds);
+            if (crossed.length > 0) {
+                // Send emails for each crossed threshold
+                const admins = await db('project_admins')
+                    .join('users', 'users.identity_key', 'project_admins.identity_key')
+                    .where({ 'project_admins.project_id': project.id })
+                    .select('users.email');
+                const emails = admins.map((a: any) => a.email);
 
-            const totalCost = cpuCost + memCost + diskCost + netCost;
-            if (!Number.isSafeInteger(totalCost) || totalCost < 0) {
-                throw new Error('Calculated project billing cost is outside the supported integer range');
-            }
-
-            if (totalCost > 0) {
-                const metadata = {
-                    cpuCost,
-                    memCost,
-                    diskCost,
-                    netCost,
-                    rates: {
-                        CPU_RATE_PER_CORE_5MIN,
-                        MEM_RATE_PER_GB_5MIN,
-                        DISK_RATE_PER_GB_5MIN,
-                        NET_RATE_PER_GB_5MIN
-                    }
-                };
-                let lockedOldBalance = 0;
-                let newBalance = 0;
-                await db.transaction(async trx => {
-                    const lockedProject = await trx('projects').where({ id: project.id }).forUpdate().first();
-                    if (!lockedProject) throw new Error('Project disappeared while billing');
-                    lockedOldBalance = Number(lockedProject.balance);
-                    newBalance = lockedOldBalance - totalCost;
-                    if (!Number.isSafeInteger(lockedOldBalance) || !Number.isSafeInteger(newBalance)) {
-                        throw new Error('Project balance is outside the supported integer range');
-                    }
-                    await trx('projects').where({ id: project.id }).update({ balance: newBalance });
-                    await trx('project_accounting').insert({
+                for (const threshold of crossed) {
+                    await sendThresholdEmail(emails, project, newBalance, threshold);
+                    await db('logs').insert({
                         project_id: project.id,
-                        type: 'debit',
-                        amount_sats: totalCost,
-                        balance_after: newBalance,
-                        metadata: JSON.stringify(metadata)
+                        message: `Balance alert sent at threshold ${threshold}. Balance: ${newBalance}`
                     });
-                    await trx('logs').insert({
-                        project_id: project.id,
-                        message: `Billed ${totalCost} sat (CPU:${cpuCost}, MEM:${memCost}, DISK:${diskCost}, NET:${netCost}) for last 5m. New balance: ${newBalance}`
-                    });
-                });
-                logger.info({ project_uuid: project.project_uuid }, `Billed ${totalCost} sat for project (CPU:${cpuCost}, MEM:${memCost}, DISK:${diskCost}, NET:${netCost}). New balance: ${newBalance}`);
-
-                // Check thresholds
-                const notifiedThresholds = [];
-                const crossed = getCrossedThresholds(lockedOldBalance, newBalance, notifiedThresholds);
-                if (crossed.length > 0) {
-                    // Send emails for each crossed threshold
-                    const admins = await db('project_admins')
-                        .join('users', 'users.identity_key', 'project_admins.identity_key')
-                        .where({ 'project_admins.project_id': project.id })
-                        .select('users.email');
-                    const emails = admins.map((a: any) => a.email);
-
-                    for (const threshold of crossed) {
-                        await sendThresholdEmail(emails, project, newBalance, threshold);
-                        await db('logs').insert({
-                            project_id: project.id,
-                            message: `Balance alert sent at threshold ${threshold}. Balance: ${newBalance}`
-                        });
-                        logger.info({ project_uuid: project.project_uuid }, `Sent balance alert at threshold ${threshold}. Balance: ${newBalance}`);
-                    }
-                }
-
-                // Check if we need to disable ingress (balance < 0)
-                if (lockedOldBalance >= 0 && newBalance < 0) {
-                    // disable ingress
-                    // NOT ACTUALLY DISABLING INGRESS UNTIL PAYMENT IS IMPLEMENTED
-                    // await disableIngress(project.project_uuid);
-                    // await db('logs').insert({
-                    //     project_id: project.id,
-                    //     message: `Ingress disabled due to negative balance (${newBalance})`
-                    // });
-                    // logger.info({ project_uuid: project.project_uuid }, 'Ingress disabled due to negative balance');
+                    logger.info({ project_uuid: project.project_uuid }, `Sent balance alert at threshold ${threshold}. Balance: ${newBalance}`);
                 }
             }
-
         } catch (error: any) {
             logger.error({
                 project_uuid: project.project_uuid,
