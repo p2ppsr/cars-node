@@ -1,3 +1,5 @@
+import db from '../db';
+import { nodeRates } from '../billing-policy';
 import { ProtoWallet, PrivateKey } from '@bsv/sdk';
 
 export default async (_, res) => {
@@ -6,10 +8,7 @@ export default async (_, res) => {
     const ttnKey = process.env.TTN_PRIVATE_KEY;
     const projectDomain = process.env.PROJECT_DEPLOYMENT_DNS_NAME || 'example.com';
 
-    const cpuRate = parseInt(process.env.CPU_RATE_PER_CORE_5MIN || "1000", 10);
-    const memRate = parseInt(process.env.MEM_RATE_PER_GB_5MIN || "500", 10);
-    const diskRate = parseInt(process.env.DISK_RATE_PER_GB_5MIN || "10", 10);
-    const netRate = parseInt(process.env.NET_RATE_PER_GB_5MIN || "200", 10);
+    const pricing = await nodeRates(db);
 
     const mainnetWallet = new ProtoWallet(new PrivateKey(mainnetKey, 16));
     const testnetWallet = new ProtoWallet(new PrivateKey(testnetKey, 16));
@@ -25,10 +24,10 @@ export default async (_, res) => {
         testnetPublicKey: testnetPubKey,
         ...(ttnPublicKey ? { teratestnetPublicKey: ttnPublicKey } : {}),
         pricing: {
-            cpu_rate_per_5min: cpuRate,
-            mem_rate_per_gb_5min: memRate,
-            disk_rate_per_gb_5min: diskRate,
-            net_rate_per_gb_5min: netRate
+            cpu_rate_per_5min: pricing.cpu,
+            mem_rate_per_gb_5min: pricing.mem,
+            disk_rate_per_gb_5min: pricing.disk,
+            net_rate_per_gb_5min: pricing.net
         },
         projectDeploymentDomain: projectDomain
     });

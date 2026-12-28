@@ -1,3 +1,4 @@
+import { fundingExempt, getPolicy, nodeRates, sponsorAllowed, sponsorNewProject } from '../billing-policy';
 import { Router, Request, Response } from 'express';
 import { isPlayPublisher, playHost, reservedPlayDomain } from '../play-publisher';
 import crypto from 'crypto';
@@ -154,7 +155,13 @@ async function requireProjectAdminForDeploy(req: Request, res: Response, next: F
 router.post('/create', requireRegisteredUser, async (req: Request, res: Response) => {
     const { db }: { db: Knex } = req as any;
     const identityKey = (req as any).auth.identityKey;
-    let { name, network } = req.body;
+    let { name, network, billingProfile } = req.body;
+    if (billingProfile !== undefined && billingProfile !== 'bitgenius-create') {
+        return res.status(400).json({ error: 'Unsupported billing profile' });
+    }
+    if (billingProfile && !await sponsorAllowed(db, identityKey)) {
+        return res.status(403).json({ error: 'Billing profile requires operator authorization' });
+    }
     if (name != null && (typeof name !== 'string' || name.trim().length < 1 || name.trim().length > 120 || /[\x00-\x1f\x7f]/.test(name))) {
         return res.status(400).json({ error: 'Project name must be 1-120 printable characters' });
     }
@@ -210,6 +217,7 @@ router.post('/create', requireRegisteredUser, async (req: Request, res: Response
             const projectDbId = typeof first === 'object' ? first.id : first;
             if (projectDbId == null) throw new Error('Project insert did not return an id');
 
+            if (billingProfile) await sponsorNewProject(trx, projectDbId, projectId, identityKey);
             await trx('project_admins').insert({
                 project_id: projectDbId,
                 identity_key: identityKey
@@ -247,7 +255,7 @@ router.post('/create', requireRegisteredUser, async (req: Request, res: Response
     }
 
     logger.info({ projectId, name, network }, 'Project created');
-    return ok(res, { projectId }, 'Project created');
+    return ok(res, { projectId, billingDisabled: Boolean(billingProfile) }, 'Project created');
 });
 
 /**
@@ -278,6 +286,11 @@ router.post('/:projectId/pay', requireRegisteredUser, requireProject, requirePro
             maxAmount: MAX_PAYMENT_CHUNK_SATS,
             data: { maxAmount: MAX_PAYMENT_CHUNK_SATS }
         });
+    }
+
+    const payment = (req as any).payment;
+    if (payment?.accepted !== true || !Number.isSafeInteger(payment.satoshisPaid) || payment.satoshisPaid < validation.amount) {
+        return res.status(402).json({ error: 'Matching top-up payment required' });
     }
 
     let oldBalance = 0;
@@ -592,14 +605,21 @@ router.post('/:projectId/webui/config', requireRegisteredUser, requireProject, r
  * Get project info
  * Returns billing info, SSL, custom domains, web UI config, etc.
  * The optional publication view returns only identity, network, balance
- * and custom domains from the already authorized project record.
+ * and custom domains plus the current authorized billing policy.
  */
 router.post('/:projectId/info', requireRegisteredUser, requireProject, requireProjectAdmin, async (req: Request, res: Response) => {
     const project = (req as any).project;
 
     try {
+        const { db }: { db: Knex } = req as any;
+        const [billing, defaults] = await Promise.all([getPolicy(db, project.id), nodeRates(db)]);
+        const rates = { ...defaults, ...billing.rateOverrides };
         const billingInfo = {
-            balance: Number(project.balance)
+            fundingExempt: fundingExempt(billing, rates),
+            balance: Number(project.balance),
+            disabled: billing.disabled,
+            serviceCreditSats: billing.serviceCreditSats,
+            discountBps: billing.discountBps,
         };
 
         const customDomains = {
@@ -638,7 +658,7 @@ router.post('/:projectId/info', requireRegisteredUser, requireProject, requirePr
             network: project.network,
             status,
             health,
-            billing: billingInfo,
+            billing: { ...billingInfo, rates },
             sslEnabled: status.domains.ssl,
             customDomains,
             webUIConfig,

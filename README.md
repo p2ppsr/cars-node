@@ -251,7 +251,7 @@ For larger scale or production:
 
 ### Billing and Resource Tracking
 
-CARS Node periodically queries Prometheus for CPU, memory, disk, and network usage of each project’s namespace. It calculates costs based on configured rates and debits the project’s balance. Projects must maintain a positive balance to ensure uninterrupted service. Thresholds trigger email alerts as balances drop.
+CARS Node periodically queries Prometheus for CPU, memory, disk, and network usage of each project’s namespace. It calculates costs based on configured rates and debits the project’s balance. Ordinary uploads require a positive balance. Projects with service credits, fully discounted or zero rates, or billing disabled can publish without funding. Cash debits trigger email alerts when the balance crosses a threshold.
 
 ### Domains and SSL Certificates
 
@@ -296,7 +296,7 @@ The CLI talks to CARS Node’s APIs. Everything you can do interactively (`cars`
 ### Admin Tasks (Projects, Admins, Billing)
 
 - **Create a Project:** The CLI or direct API calls can create a project. Projects start with one admin.
-- **Add/Remove Admins:** Add project admins by identity key or email. Admins can manage billing, deployments, and domains.
+- **Add/Remove Admins:** Add project admins by identity key or email. Project admins can inspect billing, top up active plans, and manage deployments and domains. The node operator controls prices and service credits.
 - **Top Up Balance:** Use `cars project topup` or the API to add funds in satoshis.
 
 ### Release Management and Artifact Deployments
@@ -306,7 +306,62 @@ The CLI talks to CARS Node’s APIs. Everything you can do interactively (`cars`
 
 ### Adjusting Pricing and Billing Policies
 
-Set rates for CPU, memory, disk, network usage in `.env`. CARS Node reads these and applies them to calculate periodic charges.
+Run `node dist/src/tools/billing-admin.js < commands.json` from a trusted
+node operator shell connected to the node database. The tool uses the same
+`MYSQL_DATABASE_URL` as CARS. Restrict shell and database access to node
+operators. There is no tenant route for changing billing policies.
+
+Use one JSON object or an atomic array of up to 500. Each write needs a
+printable actor and reason and a unique requestId of 8–128 letters, digits,
+dots, colons, underscores or hyphens. Replaying the same command returns the
+original result. Reusing an ID for a different command aborts the batch.
+Use `inspect` to see current state. Keep audit reasons free of secrets.
+
+```json
+[
+  {"action":"inspect"},
+  {"action":"defaults","rates":{"cpu":1000,"mem":500,"disk":10,"net":200},"actor":"operator","reason":"Base tariff","requestId":"example-01"},
+  {"action":"policy","projectId":"0123456789abcdef0123456789abcdef","discountBps":2500,"rates":{"mem":400},"actor":"operator","reason":"Partner rate","requestId":"example-02"},
+  {"action":"credit","projectId":"0123456789abcdef0123456789abcdef","amountSats":500,"actor":"operator","reason":"Service adjustment","requestId":"example-03"},
+  {"action":"policy","projectId":"0123456789abcdef0123456789abcdef","disabled":true,"actor":"operator","reason":"Covered by subscription","requestId":"example-04"},
+  {"action":"inspect","projectId":"0123456789abcdef0123456789abcdef"}
+]
+```
+
+- Prices are integer satoshis per CPU core or GiB for each five-minute
+  window, from zero to one billion. Project overrides take precedence over
+  node overrides, then environment defaults. Omitted keys remain unchanged.
+  Set a key to `null` to inherit it again. The public pricing endpoint shows
+  current node prices. Full authenticated project info includes effective rates.
+- `discountBps` ranges from 0 to 10000. Each resource rounds up as before.
+  The discount applies to the sum and fractional discounts carry forward.
+  Positive service credits cover the remainder before any cash debit.
+  They never enter wallet funds or change historical debits. The credit
+  record carries a zero cash amount and `metadata.kind = service_credit`.
+- `disabled: true` freezes service charges, credit consumption, new top-ups,
+  and automatic project key funding. Already submitted transfers still settle.
+  Usage with a positive measurement appears as a zero debit. Inspect
+  `metadata.usage`, `grossSats`, `discountSats`, `serviceCreditUsedSats`
+  and `billedSats` for reconciliation. Set `disabled: false` to resume
+  prospectively. Existing balances and prior billing history are preserved.
+- To constrain a policy or credit command, supply `requireAdmin` with the
+  exact registered identity key. A missing administrator aborts the batch.
+  To authorize **new** subscription projects only, use `action: "sponsor"`
+  with `identityKey`, `enabled: true` and the same write attribution fields.
+  Only a trusted platform service should hold this identity. It must verify
+  entitlement before explicitly sending `billingProfile: "bitgenius-create"`
+  to project creation. Ordinary requests keep normal billing. Confirm
+  `billingDisabled: true` on creation and `billing.disabled` on project info.
+  Publishers can skip automatic top-ups when `billing.fundingExempt` is true.
+  Revoking with `enabled: false` stops new grants and preserves existing ones.
+
+Roll out the additive migration and all metering replicas before enabling
+policies. The audit history in `billing_actions` survives project deletion.
+Older builds ignore these controls, so pause metering and sponsored creation
+before an application rollback. Preserve the tables for recovery. To exercise
+the integration test, set `CARS_BILLING_TEST_PORT` to a disposable local MySQL
+server's loopback port and optionally set `CARS_BILLING_TEST_PASSWORD` for its
+test root account. Run `npm test`. The suite creates and removes its own schema.
 
 ### Observability: Prometheus and Monitoring
 
