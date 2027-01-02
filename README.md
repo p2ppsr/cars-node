@@ -263,6 +263,24 @@ CARS Node uses Kubernetes Gateway API with Envoy Gateway and `cert-manager`:
 - You can also set custom domains by adding TXT verification records. Once verified, CARS Node updates ingress and triggers SSL certificate issuance. Be sure to point any custom domains to the cluster's ingress IP for reachability.
 - Let’s Encrypt SSL certificates are managed automatically.
 
+Ordinary upgrades keep the current certificate reference and listener order
+for every serving hostname, including legacy certificates shared by several
+hosts. A separate first-time custom host may request its own certificate.
+Shared Play certificates remain under the shared Gateway. A missing or
+ambiguous binding, stale listener status, changed domain claim or revoked
+publisher stops the release before Helm. The last deployed Helm revision
+must match the live Gateway and routes. An old Ingress-only revision, a
+repaired listener absent from the chart, or an extra release-owned route
+requires reconciliation before automatic rollback is safe. Separate routes
+owned by another release stay outside this check. Wait for any current deployment
+to finish before changing a domain or starting another upload.
+
+For a hostname migration, verify the owner, issuer, certificate names,
+expiry and current Certificate Ready condition through the operator control
+plane. Verify the new listener serves its hostname before removing the old
+one. The project controller reads Gateway and HTTPRoute status. It cannot
+verify certificate expiry from those signals.
+
 ### Logs and Debugging
 
 - **Project Logs:** Stored in MySQL’s `logs` table. View them via API or CARS CLI.
@@ -367,7 +385,21 @@ test root account. Run `npm test`. The suite creates and removes its own schema.
 
 - **Prometheus Setup:** CARS Node expects a working Prometheus endpoint.  
 - **Logs and Metrics:** You can add additional dashboards or integrate with Grafana for advanced observability.
-- **Health Endpoints:** CARS Node exposes `GET /health/live`, `GET /health/ready`, and `GET /health` for system health. Project admins can also call `POST /api/v1/project/:projectId/health` for namespace-aware checks covering app replicas, sticky routing, MySQL, MongoDB, and backend HTTP readiness.
+- **Health Endpoints:** CARS Node exposes `GET /health/live`, `GET /health/ready`, and `GET /health` for system health. Project admins can use the following two views.
+
+`POST /api/v1/project/:projectId/info` reports the observed deployment,
+ready replicas and routing. `POST /api/v1/project/:projectId/health` also
+probes the live and ready HTTP endpoints of a configured backend.
+Use the latter to verify end-to-end backend availability. Both views check
+MySQL and MongoDB for backend and combined projects. A verified standalone
+frontend omits all three backend checks.
+
+The release ID comes from the project's image tag or the published Play
+document. A maintenance image without a release tag can report a null ID.
+New releases declare their targets on the Deployment. Existing workloads
+are recognized from the generated containers, Service and routes. Missing
+required components, inconsistent revisions or stale Ready replicas keep
+the project offline.
 
 ### Shared DB Migration
 

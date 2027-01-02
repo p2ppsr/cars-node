@@ -93,7 +93,9 @@ test('default info keeps live health and its failure behavior for unrecognized v
   const { request } = await fixture(t)
   const [code, info] = await request({})
   assert.equal(code, 200)
-  assert.deepEqual(collector.mock.calls[0].arguments, [id, {includeRemoteBackendHealth: false}])
+  assert.deepEqual(collector.mock.calls[0].arguments, [id, {
+    includeRemoteBackendHealth: false, frontendCustomDomain: 'example.test', backendCustomDomain: null
+  }])
   assert.deepEqual(info.health, snapshot)
   assert.equal(info.status.online, true)
   assert.equal(info.sslEnabled, true)
