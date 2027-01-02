@@ -1,7 +1,11 @@
 import OverlayExpress from '@bsv/overlay-express';
 import db from './db';
 import logger from './logger';
-import { normalizeProjectNetwork, projectNetworkToOverlayNetwork, type ProjectNetwork } from './network';
+import { normalizeProjectNetwork, projectNetworkToOverlayNetwork } from './network';
+import { configureAdvertisementProvider } from './advertisements/provider';
+import { MongoClient } from 'mongodb';
+import { startControlDatabase } from './compat/control';
+import { inspectDiscovery, usePreparedDiscoveryJournal } from './compat/discovery';
 import { PassiveAdvertiser } from './advertisements/passive-advertiser';
 import { AdvertisementReconciler, type ReconcileReport } from './advertisements/reconciler';
 import { installDiscoveryDenylist } from './discovery-denylist';
@@ -18,7 +22,7 @@ function required(name: string): string {
 }
 
 async function main() {
-  backgroundWorkPaused(); // Reject malformed maintenance configuration before starting work.
+  const paused = backgroundWorkPaused(); // Reject malformed maintenance configuration before starting work.
   const privateKey = required('CARS_ADVERTISEMENT_PRIVATE_KEY');
   if (!/^[0-9a-f]{64}$/.test(privateKey)) {
     throw new Error('CARS_ADVERTISEMENT_PRIVATE_KEY must be 64 lowercase hexadecimal characters');
@@ -30,33 +34,26 @@ async function main() {
   const gaspIntervalMs = Number.parseInt(process.env.ADVERTISEMENT_GASP_INTERVAL_MS || '21600000', 10);
   const reconciliationEnabled = process.env.ADVERTISEMENT_RECONCILE_ENABLED !== 'false';
 
-  logger.info({ network }, 'Running CARS database migrations for advertisement controller');
-  await db.migrate.latest();
-
   const server = new OverlayExpress(
     // OverlayExpress derives the discovery Mongo namespace from the service
     // name. Use the established CARS namespace so the singleton controller
     // owns the same CARS_lookup_services state as the project fleet did.
     'CARS',
     privateKey,
-    process.env.ADVERTISEMENT_CONTROLLER_FQDN || 'cars-advertisements.cars-operator-system.svc.cluster.local',
-    process.env.ADVERTISEMENT_ADMIN_BEARER_TOKEN,
+    process.env.ADVERTISEMENT_CONTROLLER_FQDN || 'cars-advertisement-controller.cars-operator-system.svc.cluster.local',
+    process.env.ADVERTISEMENT_ADMIN_BEARER_TOKEN || undefined,
   );
   server.configurePort(port);
   server.configureNetwork(overlayNetwork);
-  if (overlayNetwork === 'main' && process.env.TAAL_API_KEY_MAIN) {
-    server.configureArcApiKey(process.env.TAAL_API_KEY_MAIN);
-  } else if (overlayNetwork === 'test' && process.env.TAAL_API_KEY_TEST) {
-    server.configureArcApiKey(process.env.TAAL_API_KEY_TEST);
-  } else if (overlayNetwork === 'ttn' && process.env.TTN_ARCADE_URL) {
-    server.configureArcade(process.env.TTN_ARCADE_URL, {
-      apiKey: process.env.TTN_ARCADE_API_KEY,
-      deploymentId: process.env.TTN_ARCADE_DEPLOYMENT_ID,
-      chaintracksApiPrefix: process.env.TTN_CHAINTRACKS_API_PREFIX,
-    });
-  }
+  configureAdvertisementProvider(server, overlayNetwork);
+
   await server.configureKnex(required('ADVERTISEMENT_KNEX_URL'));
-  await server.configureMongo(required('ADVERTISEMENT_MONGO_URL'));
+  const mongoUrl = required('ADVERTISEMENT_MONGO_URL');
+  const inspector = new MongoClient(mongoUrl);
+  const schema = await inspectDiscovery(server.knex!, inspector.db('CARS_lookup_services'), paused)
+    .finally(() => inspector.close());
+  await startControlDatabase(db, paused);
+  await server.configureMongo(mongoUrl);
   server.configureEnableGASPSync(true);
   server.configureVerboseRequestLogging(false);
   server.configureEngineParams({
@@ -70,6 +67,7 @@ async function main() {
     logPrefix: '[CARS ADVERTISEMENT ENGINE] ',
   });
   await server.configureEngine(true);
+  usePreparedDiscoveryJournal(server, schema);
   if (!server.engine) throw new Error('Advertisement overlay engine was not configured');
 
   const reconciler = new AdvertisementReconciler(db, server.engine, privateKey, network);
@@ -106,15 +104,17 @@ async function main() {
   }, reconcileIntervalMs);
 
   server.configureHealth({
+    // The cluster-private maintenance coordinator checks the worker's idle state.
+    includeDetails: true,
     contextProvider: async () => ({
       serviceType: 'cars-advertisement-controller',
       network,
       identityKey: reconciler.identityKey,
       reconciliationEnabled,
       leader: leader.isLeader,
-      lastReconcile,
+      lastReconcile: lastReconcile?.error ? { ...lastReconcile, error: 'Reconciliation failed' } : lastReconcile,
       lastGaspAt,
-      lastGaspError,
+      lastGaspError: lastGaspError ? 'GASP sync failed' : undefined,
       maintenance: { ...worker.state, ...backgroundMaintenance(), nextGaspAt: new Date(nextGaspAt).toISOString() },
     }),
   });

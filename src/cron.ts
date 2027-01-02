@@ -1,4 +1,5 @@
 import { CronJob } from 'cron';
+import type { KnexSessionManager } from '@bsv/wallet-toolbox';
 import { checkAndFundProjectKeys } from './utils/wallet';
 import logger from './logger';
 import type { Knex } from 'knex';
@@ -7,7 +8,10 @@ import type { ProjectWallets } from './utils/wallet';
 import { backgroundWorkPaused } from './background-maintenance';
 import { DrainingTask } from './maintenance-worker';
 
-export function startCronJobs(db: Knex, wallets: ProjectWallets, lockDb: Knex = db) {
+export function startCronJobs(
+    db: Knex, wallets: ProjectWallets, lockDb: Knex = db,
+    sessions?: Pick<KnexSessionManager, 'pruneExpiredSessions'>
+) {
     const task = new DrainingTask();
     // Check project keys every 5 minutes
     const job = new CronJob(
@@ -28,6 +32,13 @@ export function startCronJobs(db: Knex, wallets: ProjectWallets, lockDb: Knex = 
                             await billProjects();
                         } catch (error) {
                             logger.error({ error, alert: 'cars.cron.billing.failed' }, 'Error in project billing cron job');
+                        }
+                        // A session can outlive its first nonce's expiry. Toolbox
+                        // keeps those claims until the session itself has expired.
+                        try {
+                            await sessions?.pruneExpiredSessions();
+                        } catch {
+                            logger.error({ alert: 'cars.cron.auth_sessions.failed' }, 'Failed to prune expired CARS auth sessions');
                         }
                     });
                 } catch (error) {

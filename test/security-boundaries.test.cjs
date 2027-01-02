@@ -125,7 +125,7 @@ test('frontend-only readiness follows startup promptly and retains availability 
   assert.match(standalone, /periodSeconds: 2\s+failureThreshold: 15/);
   assert.match(upload, /minReadySeconds: 10/);
   assert.match(upload, /maxSurge: \$\{bundle \? 2 : 1\}\s+maxUnavailable: 0/);
-  assert.match(upload, /whenUnsatisfiable: DoNotSchedule\$\{bundle \? '\\n\s+minDomains: 2' : ''\}/);
+  assert.match(upload, /whenUnsatisfiable: DoNotSchedule\$\{bundle \|\| modernBackend \? '\\n\s+minDomains: 2' : ''\}/);
 });
 
 test('deployment scratch paths are opaque and bound to both tenant identifiers', () => {
