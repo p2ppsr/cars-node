@@ -16,6 +16,8 @@ export interface ProjectGatewayOptions {
 const SHARED_HTTP_GATEWAY_NAME = 'evans-acme-http01';
 const SHARED_HTTP_GATEWAY_NAMESPACE = 'envoy-gateway-system';
 const SHARED_HTTP_GATEWAY_SECTION = 'http-acme';
+export const PROJECT_GATEWAY_CLASS = 'evans-envoy-private-pilot';
+export const PROJECT_CLUSTER_ISSUER = 'letsencrypt-production';
 
 export function gatewayObjectName(prefix: string, ...parts: string[]): string {
   const raw = [prefix, ...parts].join('-').toLowerCase();
@@ -24,7 +26,7 @@ export function gatewayObjectName(prefix: string, ...parts: string[]): string {
   return `${slug.slice(0, 52).replace(/-+$/g, '')}-${digest}`;
 }
 
-function listenerName(host: string, protocol: 'http' | 'https'): string {
+export function listenerName(host: string, protocol: 'http' | 'https'): string {
   return `${protocol}-${createHash('sha256').update(host).digest('hex').slice(0, 10)}`;
 }
 
@@ -136,7 +138,7 @@ spec:
 `;
 }
 
-export function buildProjectGatewayResources(options: ProjectGatewayOptions): string {
+export function projectGatewayRecords(options: ProjectGatewayOptions) {
   if (options.sharedPlayTLS && (!options.frontendEnabled || options.backendEnabled ||
       !playHost(options.frontendCustomDomain) || options.frontendHost === options.frontendCustomDomain)) {
     throw new Error('Shared play TLS requires one exact custom frontend hostname');
@@ -172,10 +174,31 @@ export function buildProjectGatewayResources(options: ProjectGatewayOptions): st
     }
     seen.add(record.host);
   }
+  return records;
+}
+
+export function buildProjectGatewayResources(
+  options: ProjectGatewayOptions,
+  tls?: { readonly bindings?: ReadonlyMap<string, string> },
+): string {
+  const records = projectGatewayRecords(options);
   const gatewayName = `${options.releaseName}-gateway`;
   // Only the exact HTTPS route moves. The generated platform hostname keeps
   // independent issuance. No wildcard certificate enters a project namespace.
   const local = records.filter(record => !options.sharedPlayTLS || record.host !== options.frontendCustomDomain);
+  if (!options.sharedPlayTLS && tls?.bindings) {
+    // Keep the serving listener order and certificate grouping, including
+    // legacy combined SANs. Never import arbitrary Secret names into the chart.
+    const platform = `project-${options.projectUuid}-tls`;
+    const order = [...tls.bindings.keys()];
+    if (order.length !== local.length) throw new Error('Project TLS listener count changed');
+    for (const record of local) {
+      const secret = tls.bindings.get(record.host);
+      if (secret !== record.secret && secret !== platform) throw new Error('Project TLS listener changed');
+      record.secret = secret;
+    }
+    local.sort((a, b) => order.indexOf(a.host) - order.indexOf(b.host));
+  }
   const listeners = local.map(record => `    - name: ${listenerName(record.host, 'https')}
       hostname: ${JSON.stringify(record.host)}
       port: 443
@@ -198,9 +221,9 @@ metadata:
     app: ${options.releaseName}
     created-by: cars
   annotations:
-    cert-manager.io/cluster-issuer: letsencrypt-production
+    cert-manager.io/cluster-issuer: ${PROJECT_CLUSTER_ISSUER}
 spec:
-  gatewayClassName: evans-envoy-private-pilot
+  gatewayClassName: ${PROJECT_GATEWAY_CLASS}
   listeners:
 ${listeners}`;
   return `${gateway}---\n${records.map(record => routeResources(options, gatewayName, record.host, record.port)).join('---\n')}`;

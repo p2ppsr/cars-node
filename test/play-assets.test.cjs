@@ -15,6 +15,8 @@ const owner = { 'meta.helm.sh/release-name': release, 'meta.helm.sh/release-name
 
 function build(name, id = name, extra = {}) {
   const folder = mkdtempSync(join(tmpdir(), 'play-assets-'))
+  // Match the API workspace even when a developer has a more restrictive mask.
+  const previousMask = process.umask(0o022)
   try {
     const files = {
       'Dockerfile': 'runtime', 'nginx.conf': 'nginx', 'app.svg': 'icon ' + name, 'manifest.json': '{}',
@@ -28,7 +30,10 @@ function build(name, id = name, extra = {}) {
     mkdirSync(join(folder, 'assets'))
     for (const [path, data] of Object.entries(files)) writeFileSync(join(folder, path), data)
     return staticBundle(folder, project, id.repeat(32))
-  } finally { rmSync(folder, { recursive: true, force: true }) }
+  } finally {
+    process.umask(previousMask)
+    rmSync(folder, { recursive: true, force: true })
+  }
 }
 
 function live(step) {
@@ -206,7 +211,7 @@ test('real upload serializes authorized upgrades, verifies both phases and stops
   t.mock.method(require('../dist/src/deployment-workspace'), 'deploymentWorkspaceRoot', () => join(workspace, 'work'))
   t.mock.method(require('../dist/src/namespace-lifecycle'), 'ensureProjectNamespace', async () => {})
   t.mock.method(require('../dist/src/utils/email'), 'sendDeploymentFailureEmail', async () => {})
-  let active, row, scenario, events
+  let active, row, scenario, events, tlsReads
   t.mock.method(require('../dist/src/advertisements/registry'), 'replaceProjectCapabilities', async () => events.push('advertised'))
   function db(table) {
     let query = {}, busy = false
@@ -265,6 +270,11 @@ test('real upload serializes authorized upgrades, verifies both phases and stops
     assert.equal(command, 'kubectl')
     if (args[0] === 'rollout') { events.push('rolled'); return '' }
     assert.equal(args[0], 'get')
+    if (args[1] === 'gateways.gateway.networking.k8s.io,httproutes.gateway.networking.k8s.io') {
+      tlsReads++
+      if (scenario === 'listener drift' && tlsReads === 2) return '{"items":[{"kind":"Gateway"}]}'
+      return '{"items":[]}'
+    }
     if (args.includes('--ignore-not-found')) return active ? JSON.stringify(active.deployment) : ''
     if (args[1] === 'pods') return JSON.stringify({ items: scenario === 'one endpoint' ? active.pods.slice(0, 1) : active.pods })
     if (args[1].startsWith('endpoints/')) return JSON.stringify(active.endpoints)
@@ -274,6 +284,7 @@ test('real upload serializes authorized upgrades, verifies both phases and stops
   })
   async function send(key, mode) {
     events = []
+    tlsReads = 0
     scenario = mode
     process.env.CARS_PLAY_ASSET_BRIDGE = mode === 'off' ? 'false' : 'true'
     row = { id: 2, status: 'pending', created_at: new Date(), deployment_uuid: key.repeat(32),
@@ -290,10 +301,12 @@ test('real upload serializes authorized upgrades, verifies both phases and stops
     const req = { body: gzipSync(Buffer.concat(chunks)), db, mainnetWallet: { verifySignature: async () => ({ valid: true }) },
       params: { deploymentId: row.deployment_uuid, signature: 'ab'.repeat(32) }, header: () => undefined }
     const res = { status(code) { this.code = code; return this }, json() { this.headersSent = true } }
-    await upload(req, res)
+    const previousMask = process.umask(0o022)
+    try { await upload(req, res) } finally { process.umask(previousMask) }
     assert.equal(res.code, mode === 'busy' ? 409 : 202, row.error_message)
     assert.equal(row.status, mode === 'busy' ? 'pending' :
-      ['one endpoint', 'lost claim', 'rollback'].includes(mode) ? 'failed' : 'succeeded', row.error_message)
+      ['one endpoint', 'lost claim', 'rollback', 'listener drift'].includes(mode) ? 'failed' : 'succeeded', row.error_message)
+    if (mode === 'listener drift') assert.match(row.error_message, /TLS inventory/)
     if (mode === 'one endpoint') assert.match(row.error_message, /endpoint verification/)
     if (mode === 'lost claim') assert.match(row.error_message, /claim changed/)
     if (mode === 'rollback') assert.match(row.error_message, /simulated atomic rollback/)
@@ -303,6 +316,7 @@ test('real upload serializes authorized upgrades, verifies both phases and stops
   const bridge = ['authorized', 'authorized', 'stage', 'rolled', 'verified']
   assert.deepEqual(await send('a', 'first'), initial)
   assert.deepEqual(await send('b', 'busy'), [])
+  assert.deepEqual(await send('b', 'listener drift'), ['authorized'])
   assert.deepEqual(await send('b', 'one endpoint'), bridge)
   assert.deepEqual(await send('b', 'lost claim'), [...bridge, 'authorized'])
   assert.deepEqual(await send('b', 'rollback'), [...bridge, 'authorized', 'activate'])

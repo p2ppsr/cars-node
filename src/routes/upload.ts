@@ -37,6 +37,7 @@ import {
 } from '../network';
 import { inspectProjectCapabilities, replaceProjectCapabilities } from '../advertisements/registry';
 import { projectAnnotations } from '../project-targets';
+import { authorizeProjectRouting, prepareProjectTls } from '../project-tls';
 import { buildProjectGatewayResources } from '../gateway-routes';
 import { authorizePlay, playHost } from '../play-publisher';
 import { FRONTEND_RUNTIME, staticBundle, type StaticBundle } from '../static-bundle';
@@ -250,11 +251,11 @@ export default async (req: Request, res: Response) => {
       if (!current || current.deletion_requested_at) return -1;
       project = current;
       if (!await canUpload(trx, current)) return -3;
-      // Serialize both phases under the existing project-claim protocol. A
-      // competing upload can retry its original unused URL without body loss.
-      if (assetBridge && playHost(current.frontend_custom_domain) &&
-          await trx('deploys').where({ project_id: current.id })
-            .whereIn('status', ['uploading', 'processing']).first('id')) return -2;
+      // Serialize listener planning under the existing project lock, including
+      // first installs where two uploads could otherwise race to create TLS.
+      const playAddress = playHost(current.frontend_custom_domain);
+      if ((!playAddress || assetBridge) && await trx('deploys').where({ project_id: current.id })
+          .whereIn('status', ['uploading', 'processing']).first('id')) return playAddress ? -2 : -4;
       return trx('deploys').where({ id: deploy.id, status: 'pending' }).update({
         status: 'uploading', error_message: null, accepted_at: trx.fn.now(),
       });
@@ -262,6 +263,7 @@ export default async (req: Request, res: Response) => {
     if (claimedRows === -3) {
       return res.status(401).json({ error: `Project balance must be at least 1 satoshi to upload a deployment. Current balance: ${project.balance}` });
     }
+    if (claimedRows === -4) return res.status(409).json({ error: 'Project deployment in progress', code: 'CARS_PROJECT_BUSY' });
     if (claimedRows === -2) return res.status(409).json({ error: 'Play deployment in progress', code: 'CARS_PLAY_BUSY' });
     if (claimedRows === -1) return res.status(409).json({ error: 'Project deletion is in progress', code: 'CARS_PROJECT_DELETING' });
     if (Number(claimedRows) !== 1) {
@@ -1041,7 +1043,7 @@ spec:
     //
     // 14d) Envoy Gateway routes for both frontend and backend
     //
-    const gatewayResources = buildProjectGatewayResources({
+    const gatewayOptions = {
       projectUuid: project.project_uuid,
       releaseName: helmReleaseName,
       frontendEnabled,
@@ -1051,11 +1053,7 @@ spec:
       frontendCustomDomain: valuesObj.ingressCustomFrontend,
       backendCustomDomain: valuesObj.ingressCustomBackend,
       sharedPlayTLS: play,
-    });
-    fs.writeFileSync(
-      path.join(helmDir, 'templates', 'gateway.yaml'),
-      gatewayResources
-    );
+    };
 
 
     //
@@ -1514,6 +1512,8 @@ spec:
       ], (args, _, timeoutMs) => runCommand('kubectl', args, { timeoutMs }));
       return optional && !result.trim() ? undefined : JSON.parse(result);
     };
+    const tls = await prepareProjectTls(gatewayOptions, read);
+    fs.writeFileSync(path.join(helmDir, 'templates', 'gateway.yaml'), buildProjectGatewayResources(gatewayOptions, tls));
     const steps = !bundle ? [undefined] : !assetBridge ? planAssets(bundle) : await prepareAssets(
       bundle, project.project_uuid, project.frontend_custom_domain, read,
       async () => JSON.parse(await runCommand('helm',
@@ -1531,8 +1531,11 @@ spec:
       await logStep(`Helm chart generated at ${helmDir}`);
 
       // 15) Deploy with Helm
+      await tls.recheck();
       if (play) {
         await authorizePlay(db, project, deploy.creator_identity_key, frontendEnabled, backendEnabled);
+      } else {
+        await authorizeProjectRouting(db, project.id, deploy.creator_identity_key, gatewayOptions);
       }
       const helmTimeout = process.env.CARS_HELM_TIMEOUT || '20m';
       await runCommand('helm', [

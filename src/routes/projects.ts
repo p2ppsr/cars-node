@@ -1070,12 +1070,12 @@ async function handleCustomDomain(
         await db.transaction(async trx => {
             const lockedProject = await trx('projects').where({ id: project.id }).forUpdate().first();
             if (!lockedProject) throw new Error('Project disappeared while claiming custom domain');
-            if (lockedProject[updateField] !== normalizedDomain &&
-                (reservedPlayDomain(normalizedDomain) || reservedPlayDomain(lockedProject.frontend_custom_domain))) {
+            // An in-flight chart is bound to the project's current domain claims.
+            if (lockedProject[updateField] !== normalizedDomain) {
                 const active = await trx('deploys').where({ project_id: project.id })
                     .whereIn('status', ['uploading', 'processing']).first('id');
                 if (active || lockedProject.deletion_requested_at) {
-                    throw Object.assign(new Error('Wait for project activity to finish before changing the play address'), { statusCode: 409, busy: true });
+                    throw Object.assign(new Error('Wait for project activity to finish before changing the project address'), { statusCode: 409, busy: true });
                 }
             }
             const existingClaim = await trx('cars_domain_claims').where({ domain: normalizedDomain }).forUpdate().first();

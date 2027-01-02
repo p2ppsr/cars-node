@@ -263,6 +263,20 @@ CARS Node uses Kubernetes Gateway API with Envoy Gateway and `cert-manager`:
 - You can also set custom domains by adding TXT verification records. Once verified, CARS Node updates ingress and triggers SSL certificate issuance. Be sure to point any custom domains to the cluster's ingress IP for reachability.
 - Let’s Encrypt SSL certificates are managed automatically.
 
+Ordinary upgrades keep the current certificate reference and listener order
+for every serving hostname, including legacy certificates shared by several
+hosts. A separate first-time custom host may request its own certificate.
+Shared Play certificates remain under the shared Gateway. A missing or
+ambiguous binding, stale listener status, changed domain claim or revoked
+publisher stops the release before Helm. Wait for any current deployment
+to finish before changing a domain or starting another upload.
+
+For a hostname migration, verify the owner, issuer, certificate names,
+expiry and current Certificate Ready condition through the operator control
+plane. Verify the new listener serves its hostname before removing the old
+one. The project controller reads Gateway and HTTPRoute status. It cannot
+verify certificate expiry from those signals.
+
 ### Logs and Debugging
 
 - **Project Logs:** Stored in MySQL’s `logs` table. View them via API or CARS CLI.
