@@ -70,6 +70,8 @@ export async function runCommand(
     });
 
     if (child.stdin) {
+      // A child that exits before consuming stdin can emit EPIPE separately.
+      child.stdin.once('error', () => fail(new Error('Failed to write input to ' + command)));
       if (options.input != null) child.stdin.end(options.input);
       else child.stdin.end();
     }

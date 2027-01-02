@@ -16,21 +16,30 @@ test('mainnet uses the qualified v2 provider without changing wallet service def
 })
 
 test('the configured provider still rejects missing headers and mismatched Merkle roots', async () => {
-  const original = global.fetch, seen = [], root = 'ab'.repeat(32)
+  const original = global.fetch, seen = []
+  const root = '4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b'
+  const genesis = {
+    height: 0, version: 1, previousHash: '00'.repeat(32), merkleRoot: root,
+    time: 1231006505, bits: 486604799, nonce: 2083236893,
+    hash: '000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f'
+  }
   global.fetch = async input => {
     const url = new URL(String(input)); seen.push(url.href)
     assert.equal(url.origin, 'https://headers.example.invalid')
     if (url.pathname === '/v2/network') return Response.json({ network: 'mainnet' })
+    if (['/v2/header/height/0', '/v2/header/height/125'].includes(url.pathname)) return Response.json(genesis)
     if (url.pathname === '/v2/header/height/123') return Response.json({ height: 123, merkleRoot: root })
     return new Response('', { status: 404 })
   }
   try {
     const client = walletServiceOptions('main', { CARS_MAINNET_CHAINTRACKS_URL: 'https://headers.example.invalid/v2' }).chaintracks
     assert.equal(await client.getChain(), 'main')
-    assert.equal(await client.isValidRootForHeight(root, 123), true)
-    assert.equal(await client.isValidRootForHeight('cd'.repeat(32), 123), false)
+    assert.equal(await client.isValidRootForHeight(root, 0), true)
+    assert.equal(await client.isValidRootForHeight('cd'.repeat(32), 0), false)
     assert.equal(await client.isValidRootForHeight(root, 124), false)
-    assert.equal(seen.length, 4)
+    await assert.rejects(client.isValidRootForHeight(root, 123), /invalid header/i)
+    await assert.rejects(client.isValidRootForHeight(root, 125), /wrong height/i)
+    assert.equal(seen.length, 6)
   } finally { global.fetch = original }
 })
 

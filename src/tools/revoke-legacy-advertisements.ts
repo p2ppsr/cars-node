@@ -6,12 +6,11 @@ import { Services } from '@bsv/wallet-toolbox-client';
 import db from '../db';
 import logger from '../logger';
 import { normalizeProjectNetwork, projectNetworkToWalletChain, storageUrlForChain } from '../network';
-import { PassiveAdvertiser } from '../advertisements/passive-advertiser';
+import { readControllerAdvertisements, readPublicAdvertisements } from '../advertisements/discovery';
 import { findBalanceForKey, fundKey, makeWallet } from '../utils/wallet';
 
 const controllerUrl = process.env.ADVERTISEMENT_CONTROLLER_URL ||
   'http://cars-advertisement-controller.cars-operator-system.svc.cluster.local:8081';
-const parser = new PassiveAdvertiser();
 const REVOCATION_BALANCE = 500;
 const fundingWallets = new Map<string, ReturnType<typeof makeWallet>>();
 const chainServices = new Map<string, Services>();
@@ -40,19 +39,10 @@ async function ensureRevocationBalance(
 }
 
 async function lookupController(identityKey: string, protocol: 'SHIP' | 'SLAP'): Promise<Advertisement[]> {
-  const response = await axios.post(`${controllerUrl}/lookup`, {
-    service: protocol === 'SHIP' ? 'ls_ship' : 'ls_slap',
-    query: { identityKey, limit: 10_000 },
-  }, { timeout: 60_000 });
-  if (response.data?.type !== 'output-list') return [];
-  const advertisements: Advertisement[] = [];
-  for (const output of response.data.outputs || []) {
-    const beef = Array.isArray(output.beef) ? output.beef : Array.from(Buffer.from(output.beef?.data || []));
-    const tx = Transaction.fromBEEF(beef);
-    const advertisement = parser.parseAdvertisement(tx.outputs[output.outputIndex].lockingScript);
-    advertisements.push({ ...advertisement, beef, outputIndex: output.outputIndex });
-  }
-  return advertisements;
+  return readControllerAdvertisements(identityKey, protocol, async question => {
+    const response = await axios.post(`${controllerUrl}/lookup`, question, { timeout: 60_000 });
+    return response.data;
+  });
 }
 
 async function lookupPublic(
@@ -64,25 +54,7 @@ async function lookupPublic(
   const resolver = new LookupResolver({ networkPreset });
   const advertisements: Advertisement[] = [];
   for (const protocol of ['SHIP', 'SLAP'] as const) {
-    // Call LookupResolver directly because WalletAdvertiser intentionally
-    // converts tracker failures into empty results. Key retirement must fail
-    // closed when either public discovery query is unavailable.
-    const answer = await resolver.query({
-      service: protocol === 'SHIP' ? 'ls_ship' : 'ls_slap',
-      query: { identityKey },
-    });
-    if (answer.type !== 'output-list') {
-      throw new Error(`Unexpected ${protocol} lookup response type: ${answer.type}`);
-    }
-    for (const output of answer.outputs) {
-      const beef = output.beef;
-      const tx = Transaction.fromBEEF(beef);
-      const advertisement = parser.parseAdvertisement(tx.outputs[output.outputIndex].lockingScript);
-      if (advertisement.protocol !== protocol || advertisement.identityKey !== identityKey) {
-        throw new Error(`Public ${protocol} lookup returned an advertisement for a different identity`);
-      }
-      advertisements.push({ ...advertisement, beef, outputIndex: output.outputIndex });
-    }
+    advertisements.push(...await readPublicAdvertisements(resolver, identityKey, protocol));
   }
   return advertisements;
 }

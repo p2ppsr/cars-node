@@ -28,7 +28,7 @@ export interface CARSConfig {
  * advanced engine config alignment so that the final server
  * respects the new features (adminBearerToken, sync config, etc.).
  */
-export function generateIndexTs(info: CARSConfigInfo): string {
+export function generateIndexTs(info: CARSConfigInfo, modern = false): string {
   const topicManagerNames = JSON.stringify(Object.keys(info.topicManagers || {}));
   const lookupServiceNames = JSON.stringify(Object.keys(info.lookupServices || {}));
   let imports = `
@@ -46,7 +46,7 @@ const main = async () => {
     \`CARS\`,
     runtimePrivateKey,
     process.env.HOSTING_URL!,
-    process.env.ADMIN_BEARER_TOKEN // 4th param is optional
+    process.env.ADMIN_BEARER_TOKEN || undefined // 4th param is optional
   );
   const publicDiscoveryRoot = process.env.CARS_PUBLIC_DISCOVERY_ROOT === 'true';
 
@@ -185,7 +185,16 @@ const main = async () => {
   // bootstrap compatibility. Its passive advertiser above keeps all
   // advertisement authorship in the centralized controller.
   await server.configureEngine(publicDiscoveryRoot);
-  await server.start();
+  await server.start();${modern ? `
+  // PID 1 receives signals directly. Keep active requests through shutdown.
+  const close = () => {
+    void server.close().catch(() => {
+      console.error('Overlay shutdown failed');
+      process.exitCode = 1;
+    });
+  };
+  process.on('SIGTERM', close);
+  process.on('SIGINT', close);` : ''}
 };
 
 main()`;
@@ -234,7 +243,7 @@ export function generatePackageJson(backendDependencies: Record<string, string>)
  * Produces a Dockerfile for building the backend environment
  * with optional contract artifacts if "enableContracts" is true.
  */
-export function generateDockerfile(enableContracts: boolean) {
+export function generateDockerfile(enableContracts: boolean, modern = false) {
   let file = `FROM docker.io/node:22.23.4-alpine@sha256:fe4f6d74e20370acb04ad889077d14d0f64a9c8ea6a42bc60cddf1e844699914
 WORKDIR /app
 COPY ./package.json .
@@ -254,7 +263,7 @@ COPY ./artifacts ./artifacts`
 COPY ./src ./src
 
 EXPOSE 8080
-CMD ["/wait-for-services.sh", "mysql", "3306", "mongo", "27017", "npm", "run", "start"]`;
+CMD ["/wait-for-services.sh", "mysql", "3306", "mongo", "27017", ${modern ? '"node", "--import", "tsx", "index.ts"' : '"npm", "run", "start"'}]`;
   return file;
 }
 

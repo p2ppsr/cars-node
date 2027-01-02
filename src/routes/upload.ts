@@ -8,6 +8,7 @@ import { Utils, type WalletInterface } from '@bsv/sdk';
 import type { Knex } from 'knex';
 import logger from '../logger';
 import { extractTarGz } from '../archive';
+import { ensureProjectCallback, projectCallbackEnv, requiresProjectCallback } from '../project-arc';
 import { buildProjectImage } from '../build-controller';
 import { frontendNginxConfig, validateStaticRouting } from '../frontend-static-routing';
 import { runCommand } from '../process';
@@ -358,6 +359,7 @@ export default async (req: Request, res: Response) => {
     let bundle: StaticBundle | undefined;
     const registryHost = process.env.DOCKER_REGISTRY || 'cars-registry:5000';
     let backendImage: string | null = null;
+    let modernBackend = false;
     let frontendImage: string | null = null;
 
     // --- Frontend build/push ---
@@ -435,6 +437,7 @@ EXPOSE ${frontendPort}`
 
       const backendPackageJson = readBoundedJson(backendPackageJsonPath, 'backend/package.json');
       const backendDependencies = validateDependencies(backendPackageJson.dependencies);
+      modernBackend = requiresProjectCallback(backendDependencies);
 
       // Check if sCrypt contract compilation is needed
       let enableContracts = false;
@@ -453,7 +456,7 @@ EXPOSE ${frontendPort}`
       // Create supporting files for Docker build
       fs.writeFileSync(
         path.join(backendDir, 'Dockerfile'),
-        generateDockerfile(enableContracts)
+        generateDockerfile(enableContracts, modernBackend)
       );
       fs.writeFileSync(path.join(backendDir, 'wait-for-services.sh'), generateWaitScript());
       fs.writeFileSync(path.join(backendDir, 'safe-access-logger.cjs'), generateSafeAccessLoggerCjs());
@@ -462,7 +465,7 @@ EXPOSE ${frontendPort}`
         path.join(backendDir, 'package.json'),
         JSON.stringify(generatePackageJson(backendDependencies), null, 2)
       );
-      fs.writeFileSync(path.join(backendDir, 'index.ts'), generateIndexTs(deploymentInfo));
+      fs.writeFileSync(path.join(backendDir, 'index.ts'), generateIndexTs(deploymentInfo, modernBackend));
 
       // Build + push in the isolated, tokenless build sidecar.
       backendImage = await buildProjectImage({
@@ -511,9 +514,9 @@ EXPOSE ${frontendPort}`
       : '';
 
     const overlayNetwork = projectNetworkToOverlayNetwork(projectNetwork);
-    const propagationProviderEnv = Object.entries(
-      propagationEnvironmentForNetwork(projectNetwork, project.project_uuid)
-    ).map(([name, value]) => `        - name: ${name}\n          value: ${yamlString(value)}\n`).join('');
+    const provider = propagationEnvironmentForNetwork(projectNetwork, project.project_uuid);
+    const useCallback = modernBackend && Boolean(provider.ARC_API_KEY || provider.ARCADE_URL);
+    const propagationProviderEnv = Object.entries(provider).map(([name, value]) => `        - name: ${name}\n          value: ${yamlString(value)}\n`).join('');
 
     // 14) Generate Helm chart
     // Keep the generated deployment and its recovery record separate from
@@ -649,7 +652,7 @@ metadata:
     app: {{ include "cars-project.fullname" . }}
 spec:
   replicas: {{ .Values.appReplicas }}
-  {{- if and .Values.frontendImage (not .Values.backendImage) }}
+  {{- if or (and .Values.frontendImage (not .Values.backendImage)) ${modernBackend} }}
   minReadySeconds: 10
   {{- end }}
   strategy:
@@ -667,7 +670,7 @@ spec:
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
-      {{- if and .Values.frontendImage (not .Values.backendImage) }}
+      {{- if or (and .Values.frontendImage (not .Values.backendImage)) ${modernBackend} }}
       terminationGracePeriodSeconds: 60
       {{- end }}
       securityContext:
@@ -697,7 +700,7 @@ spec:
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
-          whenUnsatisfiable: DoNotSchedule${bundle ? '\n          minDomains: 2' : ''}
+          whenUnsatisfiable: DoNotSchedule${bundle || modernBackend ? '\n          minDomains: 2' : ''}
           # Count only this ReplicaSet revision. Counting terminating pods from
           # the previous revision can legally place both replacements on one
           # node before the old replica disappears.
@@ -758,7 +761,11 @@ spec:
       containers:
       {{- if .Values.backendImage }}
       - name: backend
-        image: {{ .Values.backendImage }}
+        image: {{ .Values.backendImage }}${modernBackend ? `
+        lifecycle:
+          preStop:
+            sleep:
+              seconds: 30` : ''}
         securityContext:
           allowPrivilegeEscalation: false
           capabilities:
@@ -783,7 +790,7 @@ spec:
           value: ${yamlString(gaspSyncEnv)}
         - name: NETWORK
           value: ${yamlString(overlayNetwork)}
-${propagationProviderEnv}        - name: KNEX_URL
+${propagationProviderEnv}${useCallback ? projectCallbackEnv : ''}        - name: KNEX_URL
           valueFrom:
             secretKeyRef:
               name: {{ include "cars-project.fullname" . }}-db-connection
@@ -828,7 +835,7 @@ ${propagationProviderEnv}        - name: KNEX_URL
           failureThreshold: 30
           periodSeconds: 10
         readinessProbe:
-          tcpSocket:
+          ${modernBackend ? 'httpGet:\n            path: /health/ready' : 'tcpSocket:'}
             port: 8080
           initialDelaySeconds: 10
           periodSeconds: 10
@@ -853,7 +860,7 @@ ${propagationProviderEnv}        - name: KNEX_URL
       {{- if .Values.frontendImage }}
       - name: frontend
         image: {{ .Values.frontendImage }}
-        {{- if not .Values.backendImage }}
+        {{- if or (not .Values.backendImage) ${modernBackend} }}
         lifecycle:
           preStop:
             sleep:
@@ -1540,6 +1547,7 @@ spec:
       } else {
         await authorizeProjectRouting(db, project.id, deploy.creator_identity_key, gatewayOptions);
       }
+      if (useCallback) await ensureProjectCallback(db, project);
       const helmTimeout = process.env.CARS_HELM_TIMEOUT || '20m';
       await runCommand('helm', [
         'upgrade', '--install', helmReleaseName, helmDir,

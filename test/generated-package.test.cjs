@@ -64,11 +64,11 @@ test('generated static frontends drain from Gateway endpoints before exit', () =
 
   assert.match(
     uploadSource,
-    /if and \.Values\.frontendImage \(not \.Values\.backendImage\) \}\}[\s\S]*?terminationGracePeriodSeconds: 60/
+    /if or \(and \.Values\.frontendImage \(not \.Values\.backendImage\)\) \$\{modernBackend\} \}\}[\s\S]*?terminationGracePeriodSeconds: 60/
   )
   assert.match(
     uploadSource,
-    /if not \.Values\.backendImage \}\}[\s\S]*?preStop:[\s\S]*?sleep:[\s\S]*?seconds: 30/
+    /if or \(not \.Values\.backendImage\) \$\{modernBackend\} \}\}[\s\S]*?preStop:[\s\S]*?sleep:[\s\S]*?seconds: 30/
   )
 })
 

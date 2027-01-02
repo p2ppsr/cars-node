@@ -2,10 +2,9 @@ import 'express-async-errors';
 import express from 'express';
 import crypto from 'node:crypto';
 import db from './db';
-import { guardTopUp } from './billing-policy';
+import { startControlDatabase } from './compat/control';
+import { installAuthenticatedApi } from './auth-sessions';
 import logger from './logger';
-import { createAuthMiddleware } from '@bsv/auth-express-middleware';
-import { createPaymentMiddleware } from '@bsv/payment-express-middleware';
 import bodyParser from 'body-parser';
 import routes from './routes';
 import upload from './routes/upload';
@@ -21,7 +20,6 @@ import { collectSystemHealth } from './health';
 import { KnexSessionManager } from '@bsv/wallet-toolbox';
 import type { ProjectWallets } from './utils/wallet';
 import { disableRequestTimeout, closeHttpServer } from './http-server';
-import { KnexPaymentReplayStore } from './payment-replay';
 import { advisoryDb } from './advisory-db';
 import { backgroundWorkPaused, backgroundMaintenance } from './background-maintenance';
 import { ActiveOperations } from './maintenance-worker';
@@ -101,29 +99,13 @@ function sanitizeForLog(value: any): any {
     return value;
 }
 
-function topUpAmountFromRequest(req: any) {
-    if (req.method !== 'POST' || !/^\/api\/v1\/project\/[a-f0-9]{32}\/pay\/?$/i.test(req.path)) {
-        return 0;
-    }
-    const amount = Number(req.body?.amount);
-    if (!Number.isSafeInteger(amount) || amount <= 0 || amount > maxPaymentChunkSats) {
-        logger.warn({ path: req.path, amount, maxPaymentChunkSats }, 'Rejecting invalid CARS top-up payment amount before charging');
-        return 0;
-    }
-    return amount;
-}
-
 async function main() {
-    backgroundWorkPaused();
+    const paused = backgroundWorkPaused();
     let stopping = false;
-    let migrationsComplete = false;
     let lastHealthAlert = { fingerprint: '', emittedAt: 0 };
 
-    // Run migrations
-    logger.info('Running database migrations...');
-    await db.migrate.latest();
-    logger.info('Migrations completed.');
-    migrationsComplete = true;
+    await startControlDatabase(db, paused);
+    logger.info({ paused }, 'Control database ready');
 
     // Mainnet remains the authentication/payment wallet. Project funding uses
     // the wallet matching each project's configured network.
@@ -135,9 +117,9 @@ async function main() {
         testnet: testnetWallet,
         ...(ttnWallet ? { teratestnet: ttnWallet } : {})
     };
-    const authSessionManager = new KnexSessionManager(db);
+    const authSessionManager = new KnexSessionManager(db, { maxInitialRequestNoncesPerIdentity: 256 });
 
-    const cron = startCronJobs(db, projectWallets, advisoryDb);
+    const cron = startCronJobs(db, projectWallets, advisoryDb, authSessionManager);
     const deletions = startProjectDeletionReconciler(db, advisoryDb);
     const uploads = new ActiveOperations();
     const maintenance = () => ({ version: 1, stopping, uploads: uploads.count,
@@ -231,7 +213,7 @@ async function main() {
             testnetWalletReady: true,
             teratestnetWalletConfigured: TTN_PRIVATE_KEY != null,
             teratestnetWalletReady: ttnWallet != null,
-            migrationsComplete
+            migrationsComplete: true
         }).then(report => {
             const failedChecks = report.checks
                 .filter(check => check.status !== 'ok')
@@ -356,51 +338,7 @@ async function main() {
         next();
     });
 
-    // Authrite middleware
-    app.use(createAuthMiddleware({
-        wallet: mainnetWallet,
-        sessionManager: authSessionManager,
-        onCertificatesReceived: async (identityKey, certs) => {
-            try {
-                if (
-                    certs.length === 1 &&
-                    typeof certs[0].decryptedFields!.email === 'string'
-                    && certs[0].certifier === '02cf6cdf466951d8dfc9e7c9367511d0007ed6fba35ed42d425cc412fd6cfd4a17' &&
-                    certs[0].type === 'exOl3KM0dIJ04EW5pZgbZmPag6MdJXd3/a1enmUU/BA='
-                ) {
-                    await db('users').where('identity_key', '=', identityKey).update({
-                        email: certs[0].decryptedFields!.email
-                    })
-                }
-            } catch (error: any) {
-                logger.error({
-                    identityKey,
-                    error: error?.message || 'Unknown certificate persistence failure',
-                    alert: 'cars.auth.certificate_persistence_failed',
-                }, 'Error associating certificate with user')
-            }
-        },
-        // certificatesToRequest: {
-        //     types: {
-        //         'exOl3KM0dIJ04EW5pZgbZmPag6MdJXd3/a1enmUU/BA=': ['email']
-        //     },
-        //     certifiers: ['02cf6cdf466951d8dfc9e7c9367511d0007ed6fba35ed42d425cc412fd6cfd4a17']
-        // }
-    }));
-
-    app.post(['/api/v1/project/:projectId/pay', '/api/v1/project/:projectId/pay/quote'], guardTopUp);
-
-    // Payment middleware charges capped top-up chunks only. Larger balance fills are split by the CLI.
-    app.use(createPaymentMiddleware({
-        wallet: mainnetWallet,
-        replayStore: new KnexPaymentReplayStore(db),
-        maxPaymentHeaderBytes: 64 * 1024,
-        logger,
-        calculateRequestPrice: (req: any) => {
-            return topUpAmountFromRequest(req);
-        }
-    }))
-
+    installAuthenticatedApi(app, db, mainnetWallet, authSessionManager, maxPaymentChunkSats);
     app.use('/api/v1', routes);
 
     app.use((error: any, req: any, res: any, _next: any) => {

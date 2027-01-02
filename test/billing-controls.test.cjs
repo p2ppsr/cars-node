@@ -97,7 +97,7 @@ test('MySQL: migration, admin policy, immutable retries, concurrent metering and
       await db.destroy()
       try { await root.raw('DROP DATABASE ??', [schema]) } finally { await root.destroy() }
     })
-    await db.migrate.latest()
+    await require('../dist/src/compat/control').startControlDatabase(db, false)
     const migration = require('../dist/src/migrations/2026-12-28-001-billing-controls')
     await migration.up(db)
     await db('users').insert([owner, other].map(identity_key => ({ identity_key, email: 'fixture@example.test' })))
