@@ -1,6 +1,6 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
-const { prepareProjectTls, authorizeProjectRouting } = require('../dist/src/project-tls')
+const { prepareProjectTls: prepare, authorizeProjectRouting } = require('../dist/src/project-tls')
 const { buildProjectGatewayResources, gatewayObjectName, listenerName } = require('../dist/src/gateway-routes')
 
 const projectUuid = 'a'.repeat(32)
@@ -32,6 +32,7 @@ function fixture({ legacy = false, backend = false, alias = true } = {}) {
   if (backend) entries.push([both.backendHost, platform, 8080], [both.backendCustomDomain, custom('backend'), 8080])
   const listeners = entries.map(([hostname, name]) => ({
     name: listenerName(hostname, 'https'), hostname, port: 443, protocol: 'HTTPS',
+    allowedRoutes: { namespaces: { from: 'All' } },
     tls: { mode: 'Terminate', certificateRefs: [{ kind: 'Secret', group: '', name }] }
   }))
   const gateway = {
@@ -63,6 +64,26 @@ function fixture({ legacy = false, backend = false, alias = true } = {}) {
 const read = items => async args => {
   assert.deepEqual(args, ['gateways.gateway.networking.k8s.io,httproutes.gateway.networking.k8s.io'])
   return { items }
+}
+
+function helm(items, revision = '3') {
+  return async args => {
+    if (args[0] === 'list') {
+      assert.deepEqual(args, ['list', '-n', namespace, '--filter', '^' + releaseName + '$', '-o', 'json'])
+      return JSON.stringify(items.length ? [{ name: releaseName, namespace, status: 'deployed', revision }] : [])
+    }
+    assert.deepEqual(args, ['get', 'manifest', releaseName, '-n', namespace, '--revision', revision])
+    return items.map(item => JSON.stringify(item)).join('\n---\n')
+  }
+}
+
+async function prepareProjectTls(config, inventory) {
+  let readHelm
+  return prepare(config, async args => {
+    const result = await inventory(args)
+    if (!readHelm) readHelm = helm(structuredClone(result.items))
+    return result
+  }, args => readHelm(args))
 }
 
 test('initial issuance and independent new custom names use the existing Gateway shim', async () => {
@@ -227,9 +248,96 @@ test('pre-Helm authorization requires the same publisher, project and both domai
 test('a conflicting redirect cannot be adopted during a normal upgrade', async () => {
   const items = fixture()
   const name = gatewayObjectName('route', releaseName + '-ingress', options.frontendHost, 'http')
-  const redirect = { apiVersion, kind: 'HTTPRoute', metadata: metadata(name), spec: { hostnames: [options.frontendHost] } }
+  const redirect = { apiVersion, kind: 'HTTPRoute', metadata: metadata(name), spec: {
+    hostnames: [options.frontendHost],
+    parentRefs: [{ name: 'evans-acme-http01', namespace: 'envoy-gateway-system', sectionName: 'http-acme' }],
+    rules: [{ filters: [{ type: 'RequestRedirect', requestRedirect: { scheme: 'https', statusCode: 308 } }] }]
+  } }
+  redirect.status = { parents: [{ parentRef: redirect.spec.parentRefs[0], conditions: conditions('Accepted', 'ResolvedRefs') }] }
   items.push(redirect)
   const tls = await prepareProjectTls(options, read(items))
   redirect.metadata.annotations['meta.helm.sh/release-name'] = 'another-release'
   await assert.rejects(tls.recheck(), /redirect ownership/)
+})
+
+test('verify prior ownership and TLS grouping before Helm can prune or roll back routing', async () => {
+  for (const legacy of [false, true]) {
+    const items = fixture({ legacy })
+    await assert.rejects(prepare(options, read(items), helm(fixture({ legacy: !legacy }))), /rollback inventory/)
+    await assert.rejects(prepare(options, read(items), helm([])), /rollback inventory/)
+    await assert.rejects(prepare(options, read([]), helm(items)), /rollback inventory/)
+    await assert.rejects(prepare(options, read(items), helm([{ kind: 'Ingress' }])), /rollback inventory/)
+  }
+  const items = fixture()
+  items[0].status.listeners[0].attachedRoutes = 2
+  const narrower = structuredClone(items)
+  narrower[0].spec.listeners[0].allowedRoutes.namespaces.from = 'Same'
+  await assert.rejects(prepare(options, read(items), helm(narrower)), /rollback inventory/)
+  const path = structuredClone(items)
+  path[1].spec.rules[0].matches = [{ path: { type: 'PathPrefix', value: '/archive' } }]
+  await assert.rejects(prepare(options, read(items), helm(path)), /rollback inventory/)
+  for (const extra of [structuredClone(items[0]), structuredClone(items[1])]) {
+    extra.metadata.name = 'disjoint'
+    if (extra.kind === 'Gateway') {
+      extra.spec.listeners = [extra.spec.listeners[0]]
+      extra.spec.listeners[0].hostname = 'unrelated.example.org'
+      extra.spec.listeners[0].tls.certificateRefs[0].name = 'other'
+    }
+    const full = [...items, extra]
+    await assert.rejects(prepare(options, read(full), helm(full)), /rollback inventory/)
+    await assert.rejects(prepare(options, read(full), helm(items)), /rollback inventory/)
+    await assert.rejects(prepare(options, read(items), helm(full)), /rollback inventory/)
+    extra.metadata.annotations['meta.helm.sh/release-name'] = 'another'
+    await (await prepare(options, read(full), helm(items))).recheck()
+  }
+})
+
+test('ambiguous or failed Helm inventory and private parser failures stop before deployment', async () => {
+  const row = { name: releaseName, namespace, status: 'deployed', revision: '7' }
+  const items = fixture()
+  for (const list of [
+    [row, row], [{ ...row, namespace: 'other' }], [{ ...row, revision: '0' }],
+    [{ ...row, status: 'failed' }], [{ ...row, status: 'pending-rollback' }], [null]
+  ]) {
+    await assert.rejects(prepare(options, read(items), async () => JSON.stringify(list)), /rollback inventory/)
+  }
+  for (const invalid of [async () => { throw new Error('private command result') }, async () => 'kind: [private']) {
+    await assert.rejects(prepare(options, read(items), args => args[0] === 'list' ? JSON.stringify([row]) : invalid()),
+      e => /rollback inventory/.test(e.message) && !/private/.test(String(e.stack)))
+  }
+  let revision = '1'
+  const tls = await prepare(options, read(items), args => helm(items, revision)(args))
+  revision = '2'
+  await assert.rejects(tls.recheck(), /TLS changed/)
+})
+
+test('rollback checks use the actual rendered Play manifest and exact next bridge revision', async () => {
+  const play = { ...options, sharedPlayTLS: true, frontendCustomDomain: 'example.play.bitgenius.net' }
+  const manifest = buildProjectGatewayResources(play)
+  const items = require('yaml').parseAllDocuments(manifest).map(doc => doc.toJS())
+    .filter(x => ['Gateway', 'HTTPRoute'].includes(x.kind))
+  const baseline = fixture({ alias: false })
+  for (const item of items) {
+    const name = item.metadata.name
+    const tracked = metadata(name)
+    item.metadata = { ...tracked, annotations: { ...item.metadata.annotations, ...tracked.annotations } }
+    item.status = baseline.find(x => x.metadata.name === name)?.status || {
+      parents: item.spec.parentRefs.map(parentRef => ({ parentRef, conditions: conditions('Accepted', 'ResolvedRefs') }))
+    }
+  }
+  let revision = '3'
+  const readHelm = args => args[0] === 'list' ? helm(items, revision)(args) : manifest
+  const tls = await prepare(play, read(items), readHelm)
+  await tls.recheck()
+  await assert.rejects(tls.recheck(1), /TLS changed/)
+  revision = '4'
+  await tls.recheck(1)
+  revision = '5'
+  await assert.rejects(tls.recheck(1), /TLS changed/)
+  const shared = items.find(x => x.spec.parentRefs?.[0]?.sectionName === 'https-play')
+  shared.status.parents[0].conditions[0].status = 'False'
+  await assert.rejects(prepare(play, read(items), readHelm), /shared HTTPS/)
+  shared.status.parents[0].conditions[0].status = 'True'
+  const rename = await prepare({ ...play, frontendCustomDomain: 'new.play.bitgenius.net' }, read(items), readHelm)
+  assert.equal(rename.retired, play.frontendCustomDomain)
 })

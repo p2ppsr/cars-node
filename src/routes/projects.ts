@@ -638,7 +638,11 @@ router.post('/:projectId/info', requireRegisteredUser, requireProject, requirePr
             });
         }
 
-        const health = await collectProjectHealth(project.project_uuid, { includeRemoteBackendHealth: false });
+        const health = await collectProjectHealth(project.project_uuid, {
+            includeRemoteBackendHealth: false,
+            frontendCustomDomain: project.frontend_custom_domain,
+            backendCustomDomain: project.backend_custom_domain,
+        });
         const status = {
             online: health.online,
             lastChecked: new Date(health.checkedAt),
@@ -683,7 +687,11 @@ router.post('/:projectId/health', requireRegisteredUser, requireProject, require
     const project = (req as any).project;
 
     try {
-        const health = await collectProjectHealth(project.project_uuid, { includeRemoteBackendHealth: true });
+        const health = await collectProjectHealth(project.project_uuid, {
+            includeRemoteBackendHealth: true,
+            frontendCustomDomain: project.frontend_custom_domain,
+            backendCustomDomain: project.backend_custom_domain,
+        });
         res.status(health.status === 'error' ? 503 : 200).json(health);
     } catch (error: any) {
         logger.error({
@@ -1072,6 +1080,12 @@ async function handleCustomDomain(
             if (!lockedProject) throw new Error('Project disappeared while claiming custom domain');
             // An in-flight chart is bound to the project's current domain claims.
             if (lockedProject[updateField] !== normalizedDomain) {
+                // Do not drop a serving claim when a normal upgrade can no longer
+                // silently migrate the corresponding local certificate group.
+                const previous = lockedProject[updateField];
+                if (previous && !(play && playHost(previous))) {
+                    throw Object.assign(new Error('Prepare a verified hostname migration before replacing this domain'), { statusCode: 409, busy: true });
+                }
                 const active = await trx('deploys').where({ project_id: project.id })
                     .whereIn('status', ['uploading', 'processing']).first('id');
                 if (active || lockedProject.deletion_requested_at) {
@@ -1096,18 +1110,8 @@ async function handleCustomDomain(
                     throw error;
                 }
             }
-            const previousDomain = lockedProject[updateField];
             await trx('projects').where({ id: project.id }).update({ [updateField]: normalizedDomain });
-            if (previousDomain && previousDomain !== normalizedDomain) {
-                const otherField = domainType === 'frontend' ? 'backend_custom_domain' : 'frontend_custom_domain';
-                // A live play route still serves the old host until the next
-                // successful rollout. Keep its claim throughout failure/rollback.
-                if (lockedProject[otherField] !== previousDomain && !reservedPlayDomain(previousDomain)) {
-                    await trx('cars_domain_claims')
-                        .where({ domain: previousDomain, project_id: project.id })
-                        .del();
-                }
-            }
+            // Keep any old shared Play claim through a successful cutover.
             await trx('logs').insert({
                 project_id: project.id,
                 message: `${domainType.charAt(0).toUpperCase() + domainType.slice(1)} custom domain set: ${normalizedDomain}`

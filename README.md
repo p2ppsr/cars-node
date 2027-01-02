@@ -268,7 +268,11 @@ for every serving hostname, including legacy certificates shared by several
 hosts. A separate first-time custom host may request its own certificate.
 Shared Play certificates remain under the shared Gateway. A missing or
 ambiguous binding, stale listener status, changed domain claim or revoked
-publisher stops the release before Helm. Wait for any current deployment
+publisher stops the release before Helm. The last deployed Helm revision
+must match the live Gateway and routes. An old Ingress-only revision, a
+repaired listener absent from the chart, or an extra release-owned route
+requires reconciliation before automatic rollback is safe. Separate routes
+owned by another release stay outside this check. Wait for any current deployment
 to finish before changing a domain or starting another upload.
 
 For a hostname migration, verify the owner, issuer, certificate names,

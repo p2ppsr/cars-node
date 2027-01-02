@@ -189,6 +189,15 @@ test('disabled and unrelated domains retain recursive TXT matching and IPv6 supp
   ])
 })
 
+test('a replacement cannot release an existing serving domain or claim the new name', async t => {
+  const { request, state, notices } = await fixture(t)
+  state.project.frontend_custom_domain = 'old.example.org'
+  assert.equal(await request('new.example.org'), 409)
+  assert.deepEqual(state.writes, [])
+  assert.equal(notices.mock.callCount(), 0)
+  assert.equal(await request('old.example.org'), 200)
+})
+
 test('valid authoritative proof cannot override a busy project or another project’s claim', async t => {
   const { request, state, notices } = await fixture(t)
   state.active = { id: 8 }

@@ -6,13 +6,18 @@ const axios = require('axios')
 process.env.LOG_LEVEL = 'silent'
 process.env.NODE_ENV = 'test'
 process.env.CARS_PROJECT_DB_MODE = 'shared'
+process.env.PROJECT_DEPLOYMENT_DNS_NAME = 'example.test'
 delete process.env.MYSQL_DATABASE_URL
 const router = require('../dist/src/routes/projects').default
+const { gatewayObjectName, listenerName } = require('../dist/src/gateway-routes')
 
 const id = 'ab'.repeat(16)
 const namespace = `cars-project-${id}`
 const release = namespace.slice(0, 'cars-project-'.length + 24)
 const service = `${release}-service`
+const generated = role => `${role}.${id}.example.test`
+const routeName = (host, protocol) => gatewayObjectName('route', release + '-ingress', host, protocol)
+const httpsRoute = (items, host) => items.find(r => r.metadata.name === routeName(host, 'https'))
 const deploymentId = 'cd'.repeat(16)
 const frontend = {
   name: 'frontend',
@@ -20,11 +25,14 @@ const frontend = {
   ports: [{ containerPort: 8080 }]
 }
 
-function post(endpoint) {
+function post(endpoint, domains = {}) {
   const identityKey = 'test-admin'
   const rows = {
     users: { identity_key: identityKey },
-    projects: { id: 7, project_uuid: id, network: 'testnet', balance: 100 },
+    projects: {
+      id: 7, project_uuid: id, network: 'testnet', balance: 100,
+      frontend_custom_domain: domains.frontend || null, backend_custom_domain: domains.backend || null
+    },
     project_admins: { project_id: 7, identity_key: identityKey },
     billing_defaults: { id: 1, rate_overrides: {} }
   }
@@ -45,7 +53,70 @@ function post(endpoint) {
   })
 }
 
-function cluster(t, ports, containers = [frontend]) {
+function routing(containers, domains) {
+  const group = 'gateway.networking.k8s.io'
+  const apiVersion = group + '/v1'
+  const gatewayName = release + '-gateway'
+  const metadata = name => ({
+    name, namespace, uid: name + '-uid', generation: 3,
+    labels: { app: release, 'created-by': 'cars', 'app.kubernetes.io/managed-by': 'Helm' },
+    annotations: { 'meta.helm.sh/release-name': release, 'meta.helm.sh/release-namespace': namespace }
+  })
+  const conditions = (...types) => types.map(type => ({ type, status: 'True', observedGeneration: 3 }))
+  const listeners = []
+  const routes = []
+  for (const { name: role } of containers) {
+    const port = role === 'frontend' ? 80 : 8080
+    for (const host of [generated(role), domains[role]].filter(Boolean)) {
+      const shared = host.endsWith('.play.bitgenius.net')
+      const sectionName = listenerName(host, 'https')
+      if (!shared) {
+        const name = host === generated(role) ? `project-${id}-tls` : `project-${id}-${role}-custom-tls`
+        listeners.push({
+          name: sectionName, hostname: host, port: 443, protocol: 'HTTPS',
+          tls: { mode: 'Terminate', certificateRefs: [{ kind: 'Secret', group: '', name }] }
+        })
+      }
+      const redirect = { name: 'evans-acme-http01', namespace: 'envoy-gateway-system', sectionName: 'http-acme' }
+      const secure = shared
+        ? { name: 'bitgenius-play', namespace: 'envoy-gateway-system', sectionName: 'https-play' }
+        : { name: gatewayName, sectionName }
+      for (const [protocol, target] of [['http', redirect], ['https', secure]]) {
+        const parentRef = { group, kind: 'Gateway', ...target }
+        const rule = protocol === 'http'
+          ? { filters: [{ type: 'RequestRedirect', requestRedirect: { scheme: 'https', statusCode: 308 } }] }
+          : { backendRefs: [{ group: '', kind: 'Service', name: service, port, weight: 1 }] }
+        routes.push({
+          apiVersion, kind: 'HTTPRoute', metadata: metadata(routeName(host, protocol)),
+          spec: { parentRefs: [parentRef], hostnames: [host], rules: [rule] },
+          status: { parents: [{ parentRef: { ...parentRef }, conditions: conditions('Accepted', 'ResolvedRefs') }] }
+        })
+      }
+      const name = routeName(host, 'https')
+      routes.push({
+        kind: 'BackendTrafficPolicy', metadata: metadata(gatewayObjectName('traffic', name)),
+        spec: {
+          targetRefs: [{ group, kind: 'HTTPRoute', name }],
+          loadBalancer: { type: 'ConsistentHash', consistentHash: { type: 'Cookie', cookie: { name: 'route' } } }
+        }
+      })
+    }
+  }
+  const gateway = {
+    apiVersion, kind: 'Gateway', metadata: metadata(gatewayName),
+    spec: { gatewayClassName: 'evans-envoy-private-pilot', listeners },
+    status: {
+      conditions: conditions('Accepted', 'Programmed'),
+      listeners: listeners.map(({ name }) => ({
+        name, attachedRoutes: 1, conditions: conditions('Accepted', 'Programmed', 'ResolvedRefs')
+      }))
+    }
+  }
+  gateway.metadata.annotations['cert-manager.io/cluster-issuer'] = 'letsencrypt-production'
+  return [gateway, ...routes]
+}
+
+function cluster(t, ports, containers = [frontend], domains = {}) {
   const deployment = { name: `${release}-deployment`, generation: 3 }
   const conditions = (...types) => types.map(type => ({ type, status: 'True' }))
   const items = [
@@ -57,22 +128,7 @@ function cluster(t, ports, containers = [frontend]) {
     { kind: 'Service', metadata: { name: service }, spec: { selector: { app: release }, sessionAffinity: 'ClientIP', ports } },
     { kind: 'PodDisruptionBudget', metadata: deployment },
     { kind: 'HorizontalPodAutoscaler', metadata: deployment },
-    {
-      kind: 'Gateway', metadata: { name: `${release}-gateway` },
-      status: { conditions: conditions('Accepted', 'Programmed') }
-    },
-    ...containers.map(({ name }) => ({
-      kind: 'HTTPRoute', metadata: { name: `${name}-https` },
-      spec: {
-        hostnames: [`${name}.example.test`],
-        rules: [{ backendRefs: [{ kind: 'Service', name: service, port: name === 'backend' ? 8080 : 80 }] }]
-      },
-      status: { parents: [{ conditions: conditions('Accepted', 'ResolvedRefs') }] }
-    })),
-    {
-      kind: 'BackendTrafficPolicy',
-      spec: { loadBalancer: { type: 'ConsistentHash', consistentHash: { type: 'Cookie', cookie: { name: 'route' } } } }
-    }
+    ...routing(containers, domains)
   ]
   const pods = [1, 2].map(index => ({
     metadata: { name: `${release}-${index}`, labels: { app: release } },
@@ -111,7 +167,7 @@ test('info and health report a ready static deployment without database or backe
     assert.equal(report.online, true)
     assert.equal(report.status, 'ok')
     assert.equal(report.deploymentId, deploymentId)
-    assert.deepEqual(report.hosts, { frontend: 'frontend.example.test', backend: null })
+    assert.deepEqual(report.hosts, { frontend: generated('frontend'), backend: null })
     assert.deepEqual(report.issues, [])
     assert.ok(!report.checks.some(check => ['mysql', 'mongo', 'backend-http'].includes(check.name)))
   }
@@ -155,8 +211,8 @@ for (const mixed of [false, true]) {
     const health = await post('health')
     assert.equal(health.code, 200)
     assert.equal(health.body.online, true)
-    assert.equal(health.body.hosts.backend, 'backend.example.test')
-    assert.equal(health.body.hosts.frontend, mixed ? 'frontend.example.test' : null)
+    assert.equal(health.body.hosts.backend, generated('backend'))
+    assert.equal(health.body.hosts.frontend, mixed ? generated('frontend') : null)
     assert.deepEqual(health.body.checks.slice(-3).map(x => x.name), ['mysql', 'mongo', 'backend-http'])
     assert.deepEqual(probes.mock.calls.map(c => c.arguments[0]), ['live', 'ready']
       .map(check => `http://${service}.${namespace}.svc.cluster.local:8080/health/${check}`))
@@ -192,7 +248,7 @@ test('completed pods are historical, but current Ready replicas are required', a
 
 test('reject unrelated, inactive or stale Gateway bindings', async t => {
   const { items } = cluster(t, [frontendPort])
-  const route = items.find(r => r.kind === 'HTTPRoute')
+  const route = httpsRoute(items, generated('frontend'))
   const ref = route.spec.rules[0].backendRefs[0]
   ref.name = 'unrelated'
   assert.equal((await post('health')).code, 503)
@@ -203,6 +259,91 @@ test('reject unrelated, inactive or stale Gateway bindings', async t => {
   route.metadata.generation = 3
   route.status.parents[0].conditions[0].observedGeneration = 2
   assert.equal((await post('health')).code, 503)
+})
+
+async function expectRoutingFailure(domains) {
+  const info = await post('info', domains)
+  const health = await post('health', domains)
+  assert.equal(info.code, 200)
+  assert.equal(info.body.status.online, false)
+  assert.equal(health.code, 503)
+  for (const report of [info.body.health, health.body]) {
+    assert.equal(report.online, false)
+    assert.deepEqual(report.issues.map(issue => issue.name), ['gateway-routing'])
+  }
+}
+
+test('the generated host and HTTP redirect cannot mask an unavailable custom HTTPS listener', async t => {
+  const domains = { frontend: 'custom.example.test' }
+  const { items, probes } = cluster(t, [frontendPort], [frontend], domains)
+  const gateway = items.find(item => item.kind === 'Gateway')
+  const custom = gateway.status.listeners.find(l => l.name === listenerName(domains.frontend, 'https'))
+  const resolved = custom.conditions.find(c => c.type === 'ResolvedRefs')
+  const route = httpsRoute(items, domains.frontend)
+  assert.equal((await post('health', domains)).code, 200)
+  const redirect = items.find(r => r.metadata.name === routeName(domains.frontend, 'http'))
+  redirect.status.parents[0].conditions[0].status = 'False'
+  await expectRoutingFailure(domains)
+  redirect.status.parents[0].conditions[0].status = 'True'
+  route.spec.rules[0].matches = [{ path: { type: 'PathPrefix', value: '/archive' } }]
+  await expectRoutingFailure(domains)
+  delete route.spec.rules[0].matches
+  resolved.status = 'False'
+  await expectRoutingFailure(domains)
+  resolved.status = 'True'
+  delete resolved.observedGeneration
+  await expectRoutingFailure(domains)
+  resolved.observedGeneration = gateway.metadata.generation
+  const parent = route.spec.parentRefs[0]
+  delete parent.sectionName
+  await expectRoutingFailure(domains)
+  parent.sectionName = custom.name
+  route.status.parents[0].parentRef.name = 'different-gateway'
+  await expectRoutingFailure(domains)
+  route.status.parents[0].parentRef.name = gateway.metadata.name
+  assert.equal((await post('health', domains)).code, 200)
+  items.splice(items.indexOf(route), 1)
+  assert.ok(items.some(item => item.metadata.name === routeName(domains.frontend, 'http')))
+  await expectRoutingFailure(domains)
+  assert.equal(probes.mock.callCount(), 0)
+})
+
+test('both views require each assigned backend host and the generated route', async t => {
+  const domains = { backend: 'api.example.test' }
+  const { items } = cluster(t, [backendPort], [backend], domains)
+  assert.equal((await post('health', domains)).code, 200)
+  await expectRoutingFailure({ backend: 'replacement.example.test' })
+  const generatedRoute = httpsRoute(items, generated('backend'))
+  items.splice(items.indexOf(generatedRoute), 1)
+  await expectRoutingFailure(domains)
+  items.push(generatedRoute)
+  items.splice(items.indexOf(httpsRoute(items, domains.backend)), 1)
+  await expectRoutingFailure(domains)
+})
+
+test('an assigned hostname missing entirely from the Gateway cannot be inferred from generated routes', async t => {
+  cluster(t, [frontendPort])
+  await expectRoutingFailure({ frontend: 'missing.example.test' })
+})
+
+test('shared Play requires the exact external HTTPS parent and only the generated local listener', async t => {
+  const domains = { frontend: 'example.play.bitgenius.net' }
+  const { items } = cluster(t, [frontendPort], [frontend], domains)
+  const gateway = items.find(item => item.kind === 'Gateway')
+  const route = httpsRoute(items, domains.frontend)
+  assert.deepEqual(gateway.spec.listeners.map(l => l.hostname), [generated('frontend')])
+  assert.equal((await post('info', domains)).body.status.online, true)
+  assert.equal((await post('health', domains)).code, 200)
+  const parent = route.spec.parentRefs[0]
+  const observed = route.status.parents[0].parentRef
+  for (const key of ['name', 'namespace', 'sectionName']) {
+    const expected = parent[key]
+    observed[key] = parent[key] = 'wrong'
+    await expectRoutingFailure(domains)
+    observed[key] = parent[key] = expected
+  }
+  gateway.spec.listeners.push({ ...gateway.spec.listeners[0], hostname: '*.play.bitgenius.net' })
+  await expectRoutingFailure(domains)
 })
 
 test('a deployment declaration cannot silently lose a target or change releases', async t => {
@@ -223,13 +364,16 @@ test('digest-pinned frontend maintenance rebase preserves legacy port 80 without
     image: frontend.image.replace(deploymentId, 'nginx-maintenance'),
     readinessProbe: { httpGet: { port: 80, path: '/' } }
   }
-  const { items, pods } = cluster(t, [{ ...frontendPort, targetPort: 80 }], [legacy])
-  const health = await post('health')
+  const domains = { frontend: 'legacy.example.test' }
+  const { items, pods } = cluster(t, [{ ...frontendPort, targetPort: 80 }], [legacy], domains)
+  const gateway = items.find(item => item.kind === 'Gateway')
+  gateway.spec.listeners[1].tls.certificateRefs[0].name = `project-${id}-tls`
+  const health = await post('health', domains)
   assert.equal(health.body.online, true)
   assert.equal(health.body.deploymentId, null)
   legacy.image = legacy.image.replace(id, 'de'.repeat(16))
   for (const p of pods) p.spec.containers[0].image = legacy.image
-  assert.equal((await post('health')).code, 503)
+  assert.equal((await post('health', domains)).code, 503)
   assert.equal(items[0].spec.template.spec.containers[0], legacy)
 })
 

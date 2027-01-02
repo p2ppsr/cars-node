@@ -3,12 +3,14 @@ import {
   gatewayObjectName, listenerName, projectGatewayRecords, PROJECT_CLUSTER_ISSUER, PROJECT_GATEWAY_CLASS,
   type ProjectGatewayOptions,
 } from './gateway-routes';
+import { checkedRelease, type ReadHelm } from './project-helm';
 import { reservedPlayDomain } from './play-publisher';
 
 type Read = (names: string[]) => Promise<any>;
 interface TlsPlan {
   bindings?: ReadonlyMap<string, string>;
-  recheck(): Promise<void>;
+  retired?: string;
+  recheck(phase?: number): Promise<void>;
 }
 
 function current(status: any, generation: number, ...types: string[]) {
@@ -30,26 +32,37 @@ function owned(item: any, release: string, namespace: string) {
 }
 
 function routeReady(route: any, gateway: any, section: string, release: string, host: string, port: number) {
-  const { namespace, name } = gateway.metadata;
-  const parent = (ref: any) => ref?.name === name && (ref.namespace ?? namespace) === namespace &&
+  const { namespace } = gateway.metadata;
+  const redirect = section === 'http-acme';
+  const shared = section === 'https-play';
+  const name = redirect ? 'evans-acme-http01' : shared ? 'bitgenius-play' : gateway.metadata.name;
+  const targetNamespace = shared || redirect ? 'envoy-gateway-system' : namespace;
+  const parent = (ref: any) => ref?.name === name && (ref.namespace ?? namespace) === targetNamespace &&
     (ref.group ?? 'gateway.networking.k8s.io') === 'gateway.networking.k8s.io' &&
-    (ref.kind ?? 'Gateway') === 'Gateway' && ref.sectionName === section;
+    (ref.kind ?? 'Gateway') === 'Gateway' && ref.sectionName === section && ref.port === undefined;
   const spec = route?.spec;
   const status = route?.status?.parents?.filter(p => parent(p.parentRef));
-  const refs = spec?.rules?.[0]?.backendRefs;
-  const ref = refs?.[0];
-  return owned(route, release, namespace) && spec?.hostnames?.length === 1 && spec.hostnames[0] === host &&
-    spec.parentRefs?.length === 1 && parent(spec.parentRefs[0]) &&
-    spec.rules?.length === 1 && refs?.length === 1 && ref?.name === release + '-service' &&
+  const rule = spec?.rules?.[0];
+  if (!owned(route, release, namespace) || spec?.hostnames?.length !== 1 || spec.hostnames[0] !== host ||
+      spec.parentRefs?.length !== 1 || !parent(spec.parentRefs[0]) || spec.rules?.length !== 1 ||
+      status?.length !== 1 || !current(status[0], route.metadata.generation, 'Accepted', 'ResolvedRefs')) return false;
+  if (rule.matches && !rule.matches.some(m => (m.path?.type ?? 'PathPrefix') === 'PathPrefix' &&
+      (m.path?.value ?? '/') === '/' && !m.method && !m.headers?.length && !m.queryParams?.length)) return false;
+  if (redirect) {
+    const to = rule.filters?.find(f => f.type === 'RequestRedirect')?.requestRedirect;
+    return to?.scheme === 'https' && !to.hostname && !to.path && !to.port;
+  }
+  const ref = rule.backendRefs?.[0];
+  return rule.backendRefs?.length === 1 && ref?.name === release + '-service' &&
     (ref.kind ?? 'Service') === 'Service' && (ref.namespace ?? namespace) === namespace &&
     (ref.group ?? '') === '' && ref.port === port && (ref.weight ?? 1) > 0 &&
-    status?.length === 1 && current(status[0], route.metadata.generation, 'Accepted', 'ResolvedRefs');
+    !rule.filters?.some(f => f.type === 'RequestRedirect' || f.type === 'URLRewrite');
 }
 
 // The deployment identity can read Gateway API status, not cert-manager
 // Certificate conditions. Preserve every serving binding. A change to an
 // existing Secret or its SAN set requires a separately verified migration.
-async function inspect(options: ProjectGatewayOptions, read: Read) {
+function inspect(options: ProjectGatewayOptions, items: any[], serving: boolean) {
   const { projectUuid, releaseName } = options;
   const namespace = 'cars-project-' + projectUuid;
   const gatewayName = releaseName + '-gateway';
@@ -65,7 +78,6 @@ async function inspect(options: ProjectGatewayOptions, read: Read) {
     throw new Error('Invalid project TLS identity or hostname');
   }
 
-  const { items } = await read(['gateways.gateway.networking.k8s.io,httproutes.gateway.networking.k8s.io']);
   if (!Array.isArray(items) || items.some(item => item.metadata?.namespace !== namespace ||
       item.apiVersion !== 'gateway.networking.k8s.io/v1' || !['Gateway', 'HTTPRoute'].includes(item.kind))) {
     throw new Error('Unexpected project TLS inventory');
@@ -113,14 +125,24 @@ async function inspect(options: ProjectGatewayOptions, read: Read) {
     }
   }
 
-  for (const { host, secret } of records) {
+  for (const { host, secret, port } of projectGatewayRecords(options)) {
     const redirect = routes.find(r => r.metadata.name === gatewayObjectName('route', releaseName + '-ingress', host, 'http'));
     if (redirect) {
-      if (!owned(redirect, releaseName, namespace) ||
-          redirect.spec?.hostnames?.length !== 1 || redirect.spec.hostnames[0] !== host) {
-        throw new Error('Project TLS redirect ownership or hostname mismatch');
+      if (!gateway || !routeReady(redirect, gateway, 'http-acme', releaseName, host, port)) {
+        throw new Error('Project TLS redirect ownership or readiness mismatch');
       }
       identities.push([redirect.metadata.uid, redirect.metadata.generation]);
+    }
+    if (options.sharedPlayTLS && host === options.frontendCustomDomain) {
+      const name = gatewayObjectName('route', releaseName + '-ingress', host, 'https');
+      const shared = routes.filter(r => r.metadata.name === name);
+      if (shared.length || serving) {
+        if (!gateway || shared.length !== 1 || !routeReady(shared[0], gateway, 'https-play', releaseName, host, port)) {
+          throw new Error('Project shared HTTPS route is not ready');
+        }
+        identities.push([shared[0].metadata.uid, shared[0].metadata.generation]);
+      }
+      continue;
     }
     if (gateways.some(g => g !== gateway && g.spec?.listeners?.some(l =>
         l.hostname === host || l.tls?.certificateRefs?.some(ref => ref.name === (bindings.get(host) ?? secret))))) {
@@ -129,7 +151,7 @@ async function inspect(options: ProjectGatewayOptions, read: Read) {
     if (bindings.has(host)) continue;
     // A clean install or a new independent custom hostname still uses normal
     // first issuance. Never expand a generated certificate already in use.
-    if ((!gateway && items.length) || (gateway && secret === platform) ||
+    if (serving || (gateway && secret === platform) ||
         routes.some(r => r.spec?.hostnames?.includes(host))) {
       throw new Error('Project TLS hostname change requires separate preparation');
     }
@@ -138,13 +160,27 @@ async function inspect(options: ProjectGatewayOptions, read: Read) {
   return { bindings, identity: JSON.stringify([identities, [...bindings]]) };
 }
 
-export async function prepareProjectTls(options: ProjectGatewayOptions, read: Read): Promise<TlsPlan> {
-  const plan = await inspect(options, read);
+export function assertServingRoutes(options: ProjectGatewayOptions, items: any[]): void {
+  inspect(options, items, true);
+}
+
+export async function prepareProjectTls(options: ProjectGatewayOptions, read: Read, helm?: ReadHelm): Promise<TlsPlan> {
+  const check = async () => {
+    const { items } = await read(['gateways.gateway.networking.k8s.io,httproutes.gateway.networking.k8s.io']);
+    const plan = inspect(options, items, false);
+    const previous = await checkedRelease(options, items, plan.bindings, helm);
+    return { ...plan, ...previous };
+  };
+  const plan = await check();
   return {
-    bindings: plan.bindings,
-    async recheck() {
-      const latest = await inspect(options, read);
-      if (latest.identity !== plan.identity) throw new Error('Project TLS changed before Helm upgrade');
+    bindings: plan.bindings, retired: plan.retired,
+    async recheck(phase = 0) {
+      const latest = await check();
+      // Only the two-step Play bridge can advance our own revision.
+      if (latest.identity !== plan.identity || latest.retired !== plan.retired || latest.revision !== plan.revision + phase ||
+          (phase && (phase !== 1 || !options.sharedPlayTLS || !plan.revision))) {
+        throw new Error('Project TLS changed before Helm upgrade');
+      }
     },
   };
 }

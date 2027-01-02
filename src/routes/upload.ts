@@ -254,7 +254,7 @@ export default async (req: Request, res: Response) => {
       // Serialize listener planning under the existing project lock, including
       // first installs where two uploads could otherwise race to create TLS.
       const playAddress = playHost(current.frontend_custom_domain);
-      if ((!playAddress || assetBridge) && await trx('deploys').where({ project_id: current.id })
+      if (await trx('deploys').where({ project_id: current.id })
           .whereIn('status', ['uploading', 'processing']).first('id')) return playAddress ? -2 : -4;
       return trx('deploys').where({ id: deploy.id, status: 'pending' }).update({
         status: 'uploading', error_message: null, accepted_at: trx.fn.now(),
@@ -1522,7 +1522,7 @@ spec:
         project_id: project.id, deployment_uuid: id, creator_identity_key: deploy.creator_identity_key, status: 'succeeded',
       }).first('id'),
     );
-    for (const step of steps) {
+    for (const [index, step] of steps.entries()) {
       writeDeployment(step);
       if (step && assetBridge) {
         const mode = 'playAssetStaging' in step.values ? 'stage' : step.retained ? 'retain previous' : 'single bundle';
@@ -1531,9 +1531,12 @@ spec:
       await logStep(`Helm chart generated at ${helmDir}`);
 
       // 15) Deploy with Helm
-      await tls.recheck();
+      await tls.recheck(index);
       if (play) {
         await authorizePlay(db, project, deploy.creator_identity_key, frontendEnabled, backendEnabled);
+        if (tls.retired && !await db('cars_domain_claims').where({ project_id: project.id, domain: tls.retired }).first('domain')) {
+          throw new Error('Previous Play domain claim changed before deployment');
+        }
       } else {
         await authorizeProjectRouting(db, project.id, deploy.creator_identity_key, gatewayOptions);
       }

@@ -5,6 +5,8 @@ import { getProjectDbMode, getSharedDbConfig } from './shared-db';
 import { assertProjectId, auditProjectNamespaces } from './namespace-lifecycle';
 import { activeDeletionIds } from './project-deletion';
 import { projectTargets } from './project-targets';
+import { assertServingRoutes } from './project-tls';
+import { playHost } from './play-publisher';
 import { createKubernetesNamespaceReader } from './kubernetes-health';
 
 type HealthStatus = 'ok' | 'degraded' | 'error';
@@ -312,6 +314,8 @@ export async function collectSystemHealth(db: Knex, options: {
 
 export async function collectProjectHealth(projectId: string, options: {
     includeRemoteBackendHealth?: boolean;
+    frontendCustomDomain?: string | null;
+    backendCustomDomain?: string | null;
 } = {}) {
     assertProjectId(projectId);
     const namespace = namespaceForProject(projectId);
@@ -365,16 +369,6 @@ export async function collectProjectHealth(projectId: string, options: {
         policy.spec?.loadBalancer?.consistentHash?.cookie?.name === 'route'
     );
     const stickyIngress = legacyStickyIngress || stickyGatewayRoutes;
-    const current = (resource: any, conditions: any[], type: string) =>
-        conditions?.some(c => c.type === type && c.status === 'True' &&
-            (c.observedGeneration === undefined || c.observedGeneration === resource.metadata?.generation));
-    const gatewayRoutingReady = appGateways.length > 0 && appGateways.every((gateway: any) =>
-        current(gateway, gateway.status?.conditions, 'Accepted') &&
-        current(gateway, gateway.status?.conditions, 'Programmed')
-    ) && appRoutes.length > 0 && appRoutes.every((route: any) =>
-        route.status?.parents?.some((parent: any) => current(route, parent.conditions, 'Accepted') &&
-            current(route, parent.conditions, 'ResolvedRefs'))
-    );
 
     // The chart provisions data services only when it includes a backend.
     const projectDbMode = frontendOnly ? undefined : getProjectDbMode();
@@ -461,13 +455,27 @@ export async function collectProjectHealth(projectId: string, options: {
         }),
         runHealthCheck({
             name: 'gateway-routing',
-            handler: async () => ({
-                status: gatewayRoutingReady ? 'ok' : 'error',
-                details: {
+            handler: () => {
+                // Derive expected hosts independently of the route inventory.
+                // A missing HTTPS route can leave a healthy redirect behind.
+                const containers = appDeployment?.spec?.template?.spec?.containers || [];
+                const domain = process.env.PROJECT_DEPLOYMENT_DNS_NAME;
+                if (!domain) throw new Error('Project deployment DNS name is missing');
+                assertServingRoutes({
+                    projectUuid: projectId, releaseName,
+                    frontendEnabled: containers.some(c => c.name === 'frontend'),
+                    backendEnabled: containers.some(c => c.name === 'backend'),
+                    frontendHost: `frontend.${projectId}.${domain}`,
+                    backendHost: `backend.${projectId}.${domain}`,
+                    frontendCustomDomain: options.frontendCustomDomain,
+                    backendCustomDomain: options.backendCustomDomain,
+                    sharedPlayTLS: playHost(options.frontendCustomDomain)
+                }, [...appGateways, ...appRoutes]);
+                return { details: {
                     gateways: appGateways.map((gateway: any) => gateway.metadata?.name),
                     routes: appRoutes.map((route: any) => route.metadata?.name)
-                }
-            })
+                } };
+            }
         }),
         runHealthCheck({
             name: 'traffic-stickiness',

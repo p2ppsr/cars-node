@@ -212,6 +212,25 @@ test('real upload serializes authorized upgrades, verifies both phases and stops
   t.mock.method(require('../dist/src/namespace-lifecycle'), 'ensureProjectNamespace', async () => {})
   t.mock.method(require('../dist/src/utils/email'), 'sendDeploymentFailureEmail', async () => {})
   let active, row, scenario, events, tlsReads
+  let revision = 0, routing = '', inventory = []
+  const namespace = 'cars-project-' + project
+  function installRouting(chart) {
+    routing = chart
+    revision++
+    inventory = require('yaml').parseAllDocuments(chart).map(d => d.toJS()).filter(i => ['Gateway', 'HTTPRoute'].includes(i.kind))
+    const conditions = (...types) => types.map(type => ({ type, status: 'True', observedGeneration: 1 }))
+    for (const item of inventory) {
+      Object.assign(item.metadata, { namespace, uid: item.metadata.name, generation: 1 })
+      item.metadata.labels['app.kubernetes.io/managed-by'] = 'Helm'
+      item.metadata.annotations = { ...item.metadata.annotations, ...owner }
+      item.status = item.kind === 'Gateway' ? {
+        conditions: conditions('Accepted', 'Programmed'),
+        listeners: item.spec.listeners.map(({ name }) => ({
+          name, attachedRoutes: 1, conditions: conditions('Accepted', 'Programmed', 'ResolvedRefs')
+        }))
+      } : { parents: item.spec.parentRefs.map(parentRef => ({ parentRef, conditions: conditions('Accepted', 'ResolvedRefs') })) }
+    }
+  }
   t.mock.method(require('../dist/src/advertisements/registry'), 'replaceProjectCapabilities', async () => events.push('advertised'))
   function db(table) {
     let query = {}, busy = false
@@ -228,7 +247,7 @@ test('real upload serializes authorized upgrades, verifies both phases and stops
           return scenario === 'lost claim' && events.includes('verified') ? undefined : record
         }
         assert.equal(table, 'deploys')
-        if (busy) return scenario === 'busy' ? { id: 9 } : undefined
+        if (busy) return scenario.startsWith('busy') ? { id: 9 } : undefined
         if (query.status === 'succeeded') {
           assert.equal(query.creator_identity_key, publisher)
           return { id: 8 }
@@ -240,6 +259,13 @@ test('real upload serializes authorized upgrades, verifies both phases and stops
   db.transaction = fn => fn(db)
   db.fn = { now: () => new Date() }
   t.mock.method(require('../dist/src/process'), 'runCommand', async (command, args) => {
+    if (command === 'helm' && args[0] === 'list') {
+      return JSON.stringify(revision ? [{ name: release, namespace, revision: String(revision), status: 'deployed' }] : [])
+    }
+    if (command === 'helm' && args[1] === 'manifest') {
+      assert.equal(args.at(-1), String(revision))
+      return routing
+    }
     if (command === 'helm' && args[0] === 'get') {
       assert.ok(args.includes('--all'))
       return JSON.stringify(active.values)
@@ -264,6 +290,7 @@ test('real upload serializes authorized upgrades, verifies both phases and stops
       assert.match(manifest, /minDomains: 2/)
       events.push(values.playAssetStaging ? 'stage' : 'activate')
       if (scenario === 'rollback' && !values.playAssetStaging) throw new Error('simulated atomic rollback')
+      installRouting(read('templates/gateway.yaml'))
       active = { ...live(step), primary: step.primary }
       return ''
     }
@@ -273,7 +300,7 @@ test('real upload serializes authorized upgrades, verifies both phases and stops
     if (args[1] === 'gateways.gateway.networking.k8s.io,httproutes.gateway.networking.k8s.io') {
       tlsReads++
       if (scenario === 'listener drift' && tlsReads === 2) return '{"items":[{"kind":"Gateway"}]}'
-      return '{"items":[]}'
+      return JSON.stringify({ items: inventory })
     }
     if (args.includes('--ignore-not-found')) return active ? JSON.stringify(active.deployment) : ''
     if (args[1] === 'pods') return JSON.stringify({ items: scenario === 'one endpoint' ? active.pods.slice(0, 1) : active.pods })
@@ -286,7 +313,7 @@ test('real upload serializes authorized upgrades, verifies both phases and stops
     events = []
     tlsReads = 0
     scenario = mode
-    process.env.CARS_PLAY_ASSET_BRIDGE = mode === 'off' ? 'false' : 'true'
+    process.env.CARS_PLAY_ASSET_BRIDGE = mode.endsWith('off') ? 'false' : 'true'
     row = { id: 2, status: 'pending', created_at: new Date(), deployment_uuid: key.repeat(32),
       creator_identity_key: publisher, project_id: record.id }
     const pack = require('tar-stream').pack()
@@ -303,8 +330,8 @@ test('real upload serializes authorized upgrades, verifies both phases and stops
     const res = { status(code) { this.code = code; return this }, json() { this.headersSent = true } }
     const previousMask = process.umask(0o022)
     try { await upload(req, res) } finally { process.umask(previousMask) }
-    assert.equal(res.code, mode === 'busy' ? 409 : 202, row.error_message)
-    assert.equal(row.status, mode === 'busy' ? 'pending' :
+    assert.equal(res.code, mode.startsWith('busy') ? 409 : 202, row.error_message)
+    assert.equal(row.status, mode.startsWith('busy') ? 'pending' :
       ['one endpoint', 'lost claim', 'rollback', 'listener drift'].includes(mode) ? 'failed' : 'succeeded', row.error_message)
     if (mode === 'listener drift') assert.match(row.error_message, /TLS inventory/)
     if (mode === 'one endpoint') assert.match(row.error_message, /endpoint verification/)
@@ -316,6 +343,7 @@ test('real upload serializes authorized upgrades, verifies both phases and stops
   const bridge = ['authorized', 'authorized', 'stage', 'rolled', 'verified']
   assert.deepEqual(await send('a', 'first'), initial)
   assert.deepEqual(await send('b', 'busy'), [])
+  assert.deepEqual(await send('b', 'busy off'), [])
   assert.deepEqual(await send('b', 'listener drift'), ['authorized'])
   assert.deepEqual(await send('b', 'one endpoint'), bridge)
   assert.deepEqual(await send('b', 'lost claim'), [...bridge, 'authorized'])
