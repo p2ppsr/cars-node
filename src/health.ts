@@ -4,6 +4,7 @@ import type { Knex } from 'knex';
 import { getProjectDbMode, getSharedDbConfig } from './shared-db';
 import { assertProjectId, auditProjectNamespaces } from './namespace-lifecycle';
 import { activeDeletionIds } from './project-deletion';
+import { projectTargets } from './project-targets';
 import { createKubernetesNamespaceReader } from './kubernetes-health';
 
 type HealthStatus = 'ok' | 'degraded' | 'error';
@@ -159,7 +160,8 @@ function summarizeHealth(checks: HealthCheckResult[]): HealthStatus {
 }
 
 function podReady(pod: any) {
-    return pod?.status?.phase === 'Running' && Boolean(
+    return pod?.status?.phase === 'Running' &&
+        pod.status.conditions?.some((c: any) => c.type === 'Ready' && c.status === 'True') && Boolean(
         pod?.status?.containerStatuses?.length &&
         pod.status.containerStatuses.every((container: any) => container.ready)
     );
@@ -314,8 +316,6 @@ export async function collectProjectHealth(projectId: string, options: {
     assertProjectId(projectId);
     const namespace = namespaceForProject(projectId);
     const releaseName = releaseNameForProject(projectId);
-    const projectDbMode = getProjectDbMode();
-    const sharedDbConfig = getSharedDbConfig();
     const resources = kubectlJson([
         'get',
         'deploy,sts,svc,pdb,hpa,ingress,gateway.gateway.networking.k8s.io,httproute.gateway.networking.k8s.io,backendtrafficpolicy.gateway.envoyproxy.io',
@@ -323,6 +323,62 @@ export async function collectProjectHealth(projectId: string, options: {
         '-o', 'json'
     ]);
     const pods = kubectlJson(['get', 'pods', '-n', namespace, '-o', 'json']);
+    const items = resources.items || [];
+    const appDeployment = items.find((item: any) => item.kind === 'Deployment' && item.metadata?.name === `${releaseName}-deployment`);
+    const appService = items.find((item: any) => item.kind === 'Service' && item.metadata?.name === `${releaseName}-service`);
+    const appIngresses = items.filter((item: any) => item.kind === 'Ingress');
+    const appGateways = items.filter((item: any) => item.kind === 'Gateway');
+    const appRoutes = items.filter((item: any) => item.kind === 'HTTPRoute');
+    const appTrafficPolicies = items.filter((item: any) => item.kind === 'BackendTrafficPolicy');
+    const appPdb = items.find((item: any) => item.kind === 'PodDisruptionBudget' && item.metadata?.name === `${releaseName}-deployment`);
+    const appHpa = items.find((item: any) => item.kind === 'HorizontalPodAutoscaler' && item.metadata?.name === `${releaseName}-deployment`);
+    const mongoStatefulSet = items.find((item: any) => item.kind === 'StatefulSet' && item.metadata?.name === 'mongo-rs');
+    const mongoArbiter = items.find((item: any) => item.kind === 'Deployment' && item.metadata?.name === 'mongo-arbiter');
+    // Evicted or completed replicas can remain in the API long after a rollout.
+    const appPods = (pods.items || []).filter((pod: any) => pod.metadata?.labels?.app === releaseName &&
+        !pod.metadata?.deletionTimestamp && !['Succeeded', 'Failed'].includes(pod.status?.phase));
+    const readyAppPods = appPods.filter((pod: any) => podReady(pod));
+    const hostsForPort = (port: number): string[] => {
+        const service = `${releaseName}-service`;
+        const legacy = appIngresses.flatMap((ingress: any) => (ingress.spec?.rules || [])
+            .filter((rule: any) => rule.http?.paths?.some((path: any) =>
+                path.backend?.service?.name === service && path.backend.service.port?.number === port))
+            .map((rule: any) => rule.host));
+        const routed = appRoutes.flatMap((route: any) => route.spec?.rules?.some((rule: any) =>
+            rule.backendRefs?.some((ref: any) => ref.name === service && (!ref.namespace || ref.namespace === namespace) &&
+                (!ref.kind || ref.kind === 'Service') && !ref.group && ref.port === port && ref.weight !== 0)
+        ) ? route.spec.hostnames || [] : []);
+        return [...new Set<string>([...legacy, ...routed].filter(Boolean))];
+    };
+    const frontendHosts = hostsForPort(80);
+    const backendHost = hostsForPort(8080)[0];
+    const { frontendOnly, deploymentId, error: targetError } =
+        projectTargets(projectId, appDeployment, appService, frontendHosts[0], backendHost, readyAppPods);
+
+    const legacyStickyIngress = appIngresses.length > 0 && appIngresses.every((ingress: any) =>
+        ingress.metadata?.annotations?.['nginx.ingress.kubernetes.io/affinity'] === 'cookie' &&
+        ingress.metadata?.annotations?.['nginx.ingress.kubernetes.io/session-cookie-name'] === 'route'
+    );
+    const stickyGatewayRoutes = appRoutes.length > 0 && appTrafficPolicies.some((policy: any) =>
+        policy.spec?.loadBalancer?.type === 'ConsistentHash' &&
+        policy.spec?.loadBalancer?.consistentHash?.type === 'Cookie' &&
+        policy.spec?.loadBalancer?.consistentHash?.cookie?.name === 'route'
+    );
+    const stickyIngress = legacyStickyIngress || stickyGatewayRoutes;
+    const current = (resource: any, conditions: any[], type: string) =>
+        conditions?.some(c => c.type === type && c.status === 'True' &&
+            (c.observedGeneration === undefined || c.observedGeneration === resource.metadata?.generation));
+    const gatewayRoutingReady = appGateways.length > 0 && appGateways.every((gateway: any) =>
+        current(gateway, gateway.status?.conditions, 'Accepted') &&
+        current(gateway, gateway.status?.conditions, 'Programmed')
+    ) && appRoutes.length > 0 && appRoutes.every((route: any) =>
+        route.status?.parents?.some((parent: any) => current(route, parent.conditions, 'Accepted') &&
+            current(route, parent.conditions, 'ResolvedRefs'))
+    );
+
+    // The chart provisions data services only when it includes a backend.
+    const projectDbMode = frontendOnly ? undefined : getProjectDbMode();
+    const sharedDbConfig = frontendOnly ? undefined : getSharedDbConfig();
     let pxcResources: any[] = [];
     if (projectDbMode === 'legacy-per-project') {
         try {
@@ -352,17 +408,6 @@ export async function collectProjectHealth(projectId: string, options: {
         }
     }
 
-    const items = resources.items || [];
-    const appDeployment = items.find((item: any) => item.kind === 'Deployment' && item.metadata?.name === `${releaseName}-deployment`);
-    const appService = items.find((item: any) => item.kind === 'Service' && item.metadata?.name === `${releaseName}-service`);
-    const appIngresses = items.filter((item: any) => item.kind === 'Ingress');
-    const appGateways = items.filter((item: any) => item.kind === 'Gateway');
-    const appRoutes = items.filter((item: any) => item.kind === 'HTTPRoute');
-    const appTrafficPolicies = items.filter((item: any) => item.kind === 'BackendTrafficPolicy');
-    const appPdb = items.find((item: any) => item.kind === 'PodDisruptionBudget' && item.metadata?.name === `${releaseName}-deployment`);
-    const appHpa = items.find((item: any) => item.kind === 'HorizontalPodAutoscaler' && item.metadata?.name === `${releaseName}-deployment`);
-    const mongoStatefulSet = items.find((item: any) => item.kind === 'StatefulSet' && item.metadata?.name === 'mongo-rs');
-    const mongoArbiter = items.find((item: any) => item.kind === 'Deployment' && item.metadata?.name === 'mongo-arbiter');
     const pxc = pxcResources[0];
     let dbSecret: any | undefined;
     if (projectDbMode === 'shared') {
@@ -373,59 +418,14 @@ export async function collectProjectHealth(projectId: string, options: {
         }
     }
 
-    const appPods = (pods.items || []).filter((pod: any) => pod.metadata?.labels?.app === releaseName);
-    const readyAppPods = appPods.filter((pod: any) => podReady(pod));
-    const backendContainer = appDeployment?.spec?.template?.spec?.containers?.find((container: any) => container.name === 'backend');
-    const deploymentId = typeof backendContainer?.image === 'string' ? backendContainer.image.split(':').slice(1).join(':') || null : null;
-
-    const legacyBackendHosts = appIngresses.flatMap((ingress: any) =>
-        (ingress.spec?.rules || [])
-            .filter((rule: any) => (rule.http?.paths || []).some((path: any) => path.backend?.service?.port?.number === 8080))
-            .map((rule: any) => rule.host)
-    );
-    const legacyFrontendHosts = appIngresses.flatMap((ingress: any) =>
-        (ingress.spec?.rules || [])
-            .filter((rule: any) => (rule.http?.paths || []).some((path: any) => path.backend?.service?.port?.number === 80))
-            .map((rule: any) => rule.host)
-    );
-    const routeHostsForPort = (port: number) => appRoutes.flatMap((route: any) =>
-        (route.spec?.rules || []).some((rule: any) =>
-            (rule.backendRefs || []).some((backend: any) => backend.port === port)
-        ) ? (route.spec?.hostnames || []) : []
-    );
-    const backendHosts = [...new Set([...legacyBackendHosts, ...routeHostsForPort(8080)])];
-    const frontendHosts = [...new Set([...legacyFrontendHosts, ...routeHostsForPort(80)])];
-    const backendHost = backendHosts[0];
-
-    const legacyStickyIngress = appIngresses.length > 0 && appIngresses.every((ingress: any) =>
-        ingress.metadata?.annotations?.['nginx.ingress.kubernetes.io/affinity'] === 'cookie' &&
-        ingress.metadata?.annotations?.['nginx.ingress.kubernetes.io/session-cookie-name'] === 'route'
-    );
-    const stickyGatewayRoutes = appRoutes.length > 0 && appTrafficPolicies.some((policy: any) =>
-        policy.spec?.loadBalancer?.type === 'ConsistentHash' &&
-        policy.spec?.loadBalancer?.consistentHash?.type === 'Cookie' &&
-        policy.spec?.loadBalancer?.consistentHash?.cookie?.name === 'route'
-    );
-    const stickyIngress = legacyStickyIngress || stickyGatewayRoutes;
-    const gatewayRoutingReady = appGateways.length > 0 && appGateways.every((gateway: any) => {
-        const conditions = gateway.status?.conditions || [];
-        return conditions.some((condition: any) => condition.type === 'Accepted' && condition.status === 'True') &&
-            conditions.some((condition: any) => condition.type === 'Programmed' && condition.status === 'True');
-    }) && appRoutes.length > 0 && appRoutes.every((route: any) =>
-        (route.status?.parents || []).some((parent: any) => {
-            const conditions = parent.conditions || [];
-            return conditions.some((condition: any) => condition.type === 'Accepted' && condition.status === 'True') &&
-                conditions.some((condition: any) => condition.type === 'ResolvedRefs' && condition.status === 'True');
-        })
-    );
-
-    const checks = await Promise.all([
+    const pending = [
         runHealthCheck({
             name: 'app-deployment',
             handler: async () => {
                 if (!appDeployment) {
                     throw new Error('App deployment is missing');
                 }
+                if (targetError) throw new Error(targetError);
                 const desiredReplicas = appDeployment.spec?.replicas || 0;
                 const readyReplicas = appDeployment.status?.readyReplicas || 0;
                 return {
@@ -508,6 +508,8 @@ export async function collectProjectHealth(projectId: string, options: {
                 }
             })
         }),
+    ];
+    if (!frontendOnly) pending.push(
         runHealthCheck({
             name: 'mysql',
             handler: async () => {
@@ -612,17 +614,14 @@ export async function collectProjectHealth(projectId: string, options: {
                     }
                 };
             }
-        }),
-        runHealthCheck({
+        })
+    );
+    // /info reads the observed Kubernetes state, /health also exercises HTTP.
+    if (!frontendOnly && options.includeRemoteBackendHealth) {
+        pending.push(runHealthCheck({
             name: 'backend-http',
             handler: async () => {
-                if (!options.includeRemoteBackendHealth || !backendHost) {
-                    return {
-                        status: 'degraded',
-                        message: backendHost ? 'Remote backend probe skipped' : 'No backend host found',
-                        details: { backendHost: backendHost || null }
-                    };
-                }
+                if (!backendHost) throw new Error('No backend host found');
                 const live = await fetchHttpHealth(
                     `http://${releaseName}-service.${namespace}.svc.cluster.local:8080/health/live`
                 );
@@ -638,8 +637,9 @@ export async function collectProjectHealth(projectId: string, options: {
                     }
                 };
             }
-        })
-    ]);
+        }));
+    }
+    const checks = await Promise.all(pending);
 
     const status = summarizeHealth(checks);
     const online = status === 'ok';

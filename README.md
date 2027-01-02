@@ -367,7 +367,21 @@ test root account. Run `npm test`. The suite creates and removes its own schema.
 
 - **Prometheus Setup:** CARS Node expects a working Prometheus endpoint.  
 - **Logs and Metrics:** You can add additional dashboards or integrate with Grafana for advanced observability.
-- **Health Endpoints:** CARS Node exposes `GET /health/live`, `GET /health/ready`, and `GET /health` for system health. Project admins can also call `POST /api/v1/project/:projectId/health` for namespace-aware checks covering app replicas, sticky routing, MySQL, MongoDB, and backend HTTP readiness.
+- **Health Endpoints:** CARS Node exposes `GET /health/live`, `GET /health/ready`, and `GET /health` for system health. Project admins can use the following two views.
+
+`POST /api/v1/project/:projectId/info` reports the observed deployment,
+ready replicas and routing. `POST /api/v1/project/:projectId/health` also
+probes the live and ready HTTP endpoints of a configured backend.
+Use the latter to verify end-to-end backend availability. Both views check
+MySQL and MongoDB for backend and combined projects. A verified standalone
+frontend omits all three backend checks.
+
+The release ID comes from the project's image tag or the published Play
+document. A maintenance image without a release tag can report a null ID.
+New releases declare their targets on the Deployment. Existing workloads
+are recognized from the generated containers, Service and routes. Missing
+required components, inconsistent revisions or stale Ready replicas keep
+the project offline.
 
 ### Shared DB Migration
 

@@ -36,6 +36,7 @@ import {
   type ProjectNetwork,
 } from '../network';
 import { inspectProjectCapabilities, replaceProjectCapabilities } from '../advertisements/registry';
+import { projectAnnotations } from '../project-targets';
 import { buildProjectGatewayResources } from '../gateway-routes';
 import { authorizePlay, playHost } from '../play-publisher';
 import { FRONTEND_RUNTIME, staticBundle, type StaticBundle } from '../static-bundle';
@@ -640,7 +641,8 @@ stringData:
         `apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "cars-project.fullname" . }}-deployment${bundle ? '\n  annotations: ' + JSON.stringify(bundle.annotations) : ''}
+  name: {{ include "cars-project.fullname" . }}-deployment
+  annotations: ${JSON.stringify(projectAnnotations(deploymentId, frontendEnabled, backendEnabled, bundle))}
   labels:
     app: {{ include "cars-project.fullname" . }}
 spec:
